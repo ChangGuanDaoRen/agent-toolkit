@@ -7,6 +7,7 @@
   "scripts": {
     "test": "node --test",
     "mcp": "node src/mcp.mjs",
-    "panel": "node src/panel.mjs"
+    "panel": "node src/panel.mjs",
+    "ui:check": "node scripts/ui-smoke.mjs"
   }
 }

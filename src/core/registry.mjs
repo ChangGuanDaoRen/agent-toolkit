@@ -105,6 +105,12 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
     } catch {
       throw new Error(`UNKNOWN_CAPABILITY:${step.capability}（${at}；先 list 看可用的 id）`);
     }
+    if (step.concurrency !== undefined) {
+      const value = step.concurrency;
+      if (!Number.isInteger(value) || value < 1 || value > 32) {
+        throw new Error(`PROGRAM_INVALID:${at}.concurrency：可选，整数 1–32（map 的并发度，默认取运行配置或 4）`);
+      }
+    }
     if (step.input !== undefined && (typeof step.input !== 'object' || step.input === null || Array.isArray(step.input))) {
       throw new Error(`PROGRAM_INVALID:${at}.input`);
     }

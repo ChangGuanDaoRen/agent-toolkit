@@ -51,6 +51,7 @@ const STEP_SCHEMA = {
     capability: { type: 'string', description: '函数或内置动作的 id，以 list 为准' },
     input: { type: 'object', description: '这一步的输入；引用写 $input.x 或 $steps.<更早步骤 id>.output.<字段>' },
     map: { type: 'string', description: '可选：对数组引用逐元素执行（commit 能力不允许）' },
+    concurrency: { type: 'integer', minimum: 1, maximum: 32, description: '可选：map 的并发度，默认 4' },
   },
 };
 
@@ -86,6 +87,21 @@ const TOOLS = [
     },
   },
   {
+    name: 'acceptance',
+    description: '验收模板：不给 type 就列五类模板（代码、文献、数据、文档、图像）；给了 type 与 subject 就返回可直接接在成品之后的 verify-data + judge 步骤。只拼步骤，不执行。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        type: { type: 'string', enum: ['code', 'literature', 'data', 'document', 'image'] },
+        subject: { type: 'string', description: '成品字段引用，例如 $steps.draft.output.text' },
+        reference: { type: 'string', description: '可选：原文引用，交给 judge 对照' },
+        field: { type: 'string', enum: ['text', 'base64'], description: '机械校验用哪个字段，默认 text；图片类可用 base64' },
+      },
+    },
+  },
+  {
     name: 'run_program',
     description: '按程序 id 启动一次运行；默认等最多 30 秒把回执一起带回（上限 60 秒）。',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -117,6 +133,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'wait',
+    description: '等一次运行结束：本进程内的 run 走完成通知，别的进程按退避读盘，不产生高频轮询。超时返回 timedOut=true 和当前进度，可再等一次；不要用 inspect 空转。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['runId'],
+      additionalProperties: false,
+      properties: {
+        runId: { type: 'string' },
+        timeoutMs: { type: 'number', description: '最多等多久（毫秒），默认 30000，上限 60000；0 表示立刻回当前状态' },
+      },
+    },
+  },
+  {
     name: 'resume',
     description: '续跑一次失败的运行：已成功的步骤原样继承（不重新调模型），从第一个没成功的步骤接着跑。patch 可以改那一步的输入。返回新的 runId。',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -139,6 +169,25 @@ const TOOLS = [
       type: 'object',
       properties: { limit: { type: 'number', description: '最多返回几条，默认 20' } },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'compare',
+    description: '并列对比两次运行：逐步状态、耗时、重试、错误与可读输出（各截 2000 字）。只摆事实，不判断谁更好。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object', required: ['runA', 'runB'], additionalProperties: false,
+      properties: { runA: { type: 'string' }, runB: { type: 'string' } },
+    },
+  },
+  {
+    name: 'stats',
+    description: '车间表现：最近 N 天按能力、模型与按天的运行数、成功率、平均耗时、重试次数、token 与常见错误码。只读摘要，不重跑任何东西。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { days: { type: 'number', description: '最近几天，默认 7' } },
     },
   },
   {
@@ -224,6 +273,10 @@ function structuredError(cause) {
 }
 
 async function callTool(name, args = {}) {
+  if (name === 'acceptance') {
+    if (typeof args.type !== 'string' || args.type === '') return { templates: await service.acceptanceTemplates() };
+    return service.buildAcceptance({ type: args.type, subjectRef: args.subject, referenceRef: args.reference ?? '', field: args.field === 'base64' ? 'base64' : 'text' });
+  }
   if (name === 'validate_program') {
     if (typeof args.programId === 'string' && args.programId !== '') return service.validateProgram(args.programId);
     if (!Array.isArray(args.steps)) throw new Error('VALIDATE_NEEDS_PROGRAM:给 programId，或给完整的 steps 数组');
@@ -295,6 +348,9 @@ async function callTool(name, args = {}) {
     if (outcome === 'timeout') return { runId, status: 'running', waitedMs: waitMs };
     return withHints(await service.inspectRun(runId));
   }
+  if (name === 'wait') return service.waitRun(args.runId, { timeoutMs: args.timeoutMs });
+  if (name === 'compare') return service.compareRuns(args.runA, args.runB);
+  if (name === 'stats') return service.stats({ days: args.days });
   if (name === 'status') return service.listRuns(args.limit ?? 20);
   if (name === 'inspect') return withHints(await service.inspectRun(args.runId, { verbose: args.verbose === true }));
   if (name === 'result') return service.getResult(args.runId, typeof args.stepId === 'string' && args.stepId !== '' ? { stepId: args.stepId } : {});

@@ -526,6 +526,17 @@ async function handleApi(req, url, res) {
       const runs = await service.listRuns(60);
       const latest = (runs.runs ?? []).find((run) => run.programId === programId) ?? null;
       const lastInput = latest ? readInputOf(ws, latest.runId) : null;
+      // 执行前预览：与真正跑用的是同一个 validateProgram，不维护第二套校验。
+      // 装在车间的工序才有编译预览；存档里的只能按当时的步骤跑，没有来源文件可查。
+      let preview = null;
+      let previewError = null;
+      if (source === 'installed') {
+        try {
+          preview = service.validateProgram(programId);
+        } catch (error) {
+          previewError = String(error?.message ?? error);
+        }
+      }
       return {
         id: programId,
         title,
@@ -535,8 +546,23 @@ async function handleApi(req, url, res) {
         lastInput: lastInput ?? {},
         lastRunId: latest?.runId ?? null,
         runs: (runs.runs ?? []).filter((run) => run.programId === programId).length,
+        preview,
+        previewError,
       };
     }, { reload: true }));
+    return true;
+  }
+
+  if (rest[0] === 'compare') {
+    const a = url.searchParams.get('a') ?? '';
+    const b = url.searchParams.get('b') ?? '';
+    sendJson(res, await inWorkshop(wsId, () => service.compareRuns(a, b), { reload: false }));
+    return true;
+  }
+
+  if (rest[0] === 'stats') {
+    const days = Number(url.searchParams.get('days'));
+    sendJson(res, await inWorkshop(wsId, () => service.stats({ days: Number.isFinite(days) ? days : 7 }), { reload: false }));
     return true;
   }
 

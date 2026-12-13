@@ -113,6 +113,15 @@ test('通知不回包；result 能只取指定步骤', async () => {
     const picked = JSON.parse(byStep.result.content[0].text);
     assert.equal(picked.stepId, 'd');
     assert.equal(picked.output.text, '附件正文');
+
+    // wait：不靠 inspect 轮询也能等到结束（这里已经结束，应立即返回）
+    const waited = await mcp.request({
+      jsonrpc: '2.0', id: 6, method: 'tools/call',
+      params: { name: 'wait', arguments: { runId, timeoutMs: 5000 } },
+    });
+    const result = JSON.parse(waited.result.content[0].text);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.summary.status, 'succeeded');
   } finally {
     mcp.child.kill();
   }

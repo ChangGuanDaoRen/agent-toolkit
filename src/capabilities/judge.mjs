@@ -75,6 +75,7 @@ export async function run(input, ctx) {
     user,
     schema: SCHEMA,
     ...(typeof input?.model === 'string' ? { model: input.model } : {}),
+    ...(typeof input?.role === 'string' ? { role: input.role } : {}),
     ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
     config: ctx?.config,
   });
@@ -149,6 +150,7 @@ export const contract = {
       rubric: { type: 'array', items: { type: 'string' }, description: '验收清单，一条一句' },
       reference: { type: 'string', description: '参考材料（可选）：给了就要求对照它判，而不是凭成品自身猜' },
       model: { type: 'string' },
+      role: { type: 'string', enum: ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'], description: '任务级角色：按 config 的 llm.roles 选模型；显式给 model 时 model 优先' },
       maxTokens: { type: 'integer', minimum: 1 },
     },
   },

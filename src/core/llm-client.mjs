@@ -96,10 +96,38 @@ async function callOnce({ url, key, model, messages, temperature, maxTokens, thi
  * system / user 由调用它的函数写死，不接受外部拼装；schema 给了就必须过校验。
  * 返回 { text, json?, model, usage, promptSha256, outputSha256, attempts }
  */
-export async function complete({ system, user, schema, model, temperature = 0, maxTokens, signal, config }) {
+// 任务级模型角色：按活挑模型，不按厂商排列。配置写在 config 的 llm.roles：
+//   "roles": { "extraction": "model-a", "judge": { "model": "model-b" } }
+export const MODEL_ROLES = ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'];
+
+function roleModel(llm, role, sources) {
+  const roles = llm?.roles && typeof llm.roles === 'object' ? llm.roles : {};
+  const entry = roles[role];
+  if (entry === undefined || entry === null || entry === '') {
+    const err = new Error(`MODEL_ROLE_UNSET:${role}（在 config 的 llm.roles 里配：${MODEL_ROLES.join('、')}）`);
+    err.retryable = false;
+    throw err;
+  }
+  const value = typeof entry === 'string' ? entry : entry?.model;
+  if (typeof value !== 'string' || value.trim() === '') {
+    const err = new Error(`MODEL_ROLE_UNSET:${role}（llm.roles.${role} 要写模型 id，或 { model: id }）`);
+    err.retryable = false;
+    throw err;
+  }
+  return value.trim();
+}
+
+export async function complete({ system, user, schema, model, role, temperature = 0, maxTokens, signal, config }) {
   // config 由执行器在起跑时定格后从 ctx 传下来；直接调用（CLI 单测）时才现场读一遍。
   const { llm, sources } = config ?? loadConfig();
-  const chosenModel = model ?? (typeof llm.model === 'string' ? llm.model.trim() : '');
+  const roleName = typeof role === 'string' ? role.trim() : '';
+  if (roleName !== '' && !MODEL_ROLES.includes(roleName)) {
+    const err = new Error(`MODEL_ROLE_UNKNOWN:${roleName}（可用：${MODEL_ROLES.join('、')}）`);
+    err.retryable = false;
+    throw err;
+  }
+  // 显式给了 model 就以它为准；否则按角色挑；都没有才用默认模型
+  const chosenModel = model ?? (roleName !== '' ? roleModel(llm, roleName, sources) : (typeof llm.model === 'string' ? llm.model.trim() : ''));
   const url = llmEndpoint(llm);
   if (url === '') throw notConfigured('llm.url 或 llm.baseUrl', sources);
   const key = resolveKey(llm);

@@ -892,6 +892,8 @@ button, input, select, textarea { font: inherit; }
   text-overflow: ellipsis;
 }
 .cusage.on { color: var(--ink-2); }
+.cusage.bad { color: var(--bad); }
+.hint.bad { color: var(--bad); }
 
 .tobottom {
   position: absolute;

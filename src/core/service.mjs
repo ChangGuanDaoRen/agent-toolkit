@@ -134,7 +134,29 @@ export const startRun = runner.startRun;
 export const resumeRun = runner.resumeRun;
 export const inspectRun = runner.inspectRun;
 export const getResult = runner.getResult;
+export const waitRun = runner.waitRun;
+export const compareRuns = runner.compareRuns;
+
+/** 车间表现：最近 days 天的运行摘要里聚合能力、模型与按天数据。 */
+export async function stats({ days = 7 } = {}) {
+  const { collectRunStats } = await import('./stats.mjs');
+  const asked = Number(days);
+  const windowDays = Number.isFinite(asked) && asked >= 1 ? Math.min(365, Math.floor(asked)) : 7;
+  const sinceMs = Date.now() - windowDays * 24 * 60 * 60 * 1000;
+  const listed = await runner.listRuns(500);
+  return { windowDays, ...collectRunStats({ runs: listed.runs ?? [], sinceMs }) };
+}
 export const validateProgram = runner.validateProgram;
+
+export async function acceptanceTemplates() {
+  const { listAcceptanceTemplates } = await import('./acceptance.mjs');
+  return listAcceptanceTemplates();
+}
+
+export async function buildAcceptance(args) {
+  const { buildAcceptanceSteps } = await import('./acceptance.mjs');
+  return buildAcceptanceSteps(args);
+}
 export const cancelRun = runner.cancelRun;
 export const recoverRuns = runner.recoverRuns;
 export const listRuns = runner.listRuns;

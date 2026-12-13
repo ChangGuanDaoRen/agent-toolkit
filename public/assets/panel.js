@@ -576,7 +576,18 @@ function stepRow(step, index) {
   if (step.durationMs !== undefined && step.durationMs !== null) summary.append(el('span', 'tag', fmtMs(step.durationMs)));
   summary.append(el('span', `tag${step.status === 'failed' ? ' bad' : step.status === 'running' ? ' run' : ''}`, statusText(step.status)));
   wrap.append(summary);
+  if (step.progress && step.progress.total > 0) {
+    const p = step.progress;
+    const line = el('div', 'hint', `已完成 ${p.done}/${p.total}（成功 ${p.succeeded}，失败 ${p.failed}${p.running ? `，正在跑 ${p.running}` : ''}）`);
+    wrap.append(line);
+  }
   if (step.error) wrap.append(el('pre', '', String(step.error)));
+  if (Array.isArray(step.elementErrors) && step.elementErrors.length) {
+    const box = el('details');
+    box.append(el('summary', 'hint', `失败的元素：${step.elementErrors.length} 个`));
+    box.append(el('pre', '', step.elementErrors.map((item) => `#${item.index} ${item.error ?? item.code ?? ''}`).join(String.fromCharCode(10))));
+    wrap.append(box);
+  }
   if (step.input !== undefined) {
     const box = el('details');
     box.append(el('summary', 'hint', '这一步的输入'), el('pre', '', JSON.stringify(step.input, null, 2)));
@@ -1239,10 +1250,16 @@ function renderComposer({ forceInputs = false } = {}) {
       clear.onclick = () => clearDraft();
       left.append(fill, clear);
     }
-    const hint = el('span', 'hint', programDetail.source === 'archived'
-      ? '只在运行存档里：按当时的步骤重跑'
-      : inputs.length ? 'Ctrl+Enter 运行' : '点右边圆键运行');
-    left.append(hint);
+    if (programDetail.previewError) {
+      const bad = el('span', 'hint bad', `预检不过：${programDetail.previewError}`);
+      bad.title = programDetail.previewError;
+      left.append(bad);
+    } else {
+      const hint = el('span', 'hint', programDetail.source === 'archived'
+        ? '只在运行存档里：按当时的步骤重跑'
+        : inputs.length ? 'Ctrl+Enter 运行' : '点右边圆键运行');
+      left.append(hint);
+    }
   } else if (running) {
     left.append(el('span', 'hint', `这条工序正在跑（${running.runId}）`));
   }
@@ -1261,7 +1278,7 @@ function renderComposer({ forceInputs = false } = {}) {
     send.title = '运行这条工序';
     send.setAttribute('aria-label', '运行');
     send.append(iconArrow());
-    send.disabled = !wsId || !progId;
+    send.disabled = !wsId || !progId || Boolean(programDetail?.previewError);
     send.onclick = () => submitRun();
     right.append(send);
   }
@@ -1282,13 +1299,24 @@ function renderUsage() {
     programDetail.id,
     `${programDetail.steps.length} 步`,
     inputCount ? `${inputCount} 个输入` : '不用输入',
-    `${programDetail.runs ?? runs.length} 次运行`,
   ];
+  const preview = programDetail.preview;
+  if (preview) {
+    // 模型调用要花钱：先告诉人这一步大概几次；map 的元素数运行前不知道，就标「至少」
+    bits.push(preview.modelCalls ? `模型调用 ${preview.modelCalls}${preview.modelCallsAtLeast ? '+' : ''} 次` : '不调模型');
+    if (preview.writes) bits.push(`写盘 ${preview.writes} 步`);
+    if ((preview.commits ?? []).length) bits.push(`交付 ${preview.commits.length} 步（不可逆）`);
+    if ((preview.outputFields ?? []).length) bits.push(`产物 ${preview.outputFields.join('、')}`);
+    if ((preview.warnings ?? []).some((item) => item.code === 'COMMIT_BEFORE_VERIFY')) bits.push('未验收就交付');
+  }
+  if (programDetail.previewError) bits.push('工序有问题，先修');
+  bits.push(`${programDetail.runs ?? runs.length} 次运行`);
   if (last) bits.push(`最近${statusText(last.status)} ${fmtTime(last.startedAt)}`);
   if (programDetail.source === 'archived') bits.push('按存档运行');
   node.textContent = bits.join(' · ');
   node.classList.toggle('on', Boolean(programDetail.inputs?.length));
-  node.title = overview?.workshop?.path ?? '';
+  node.classList.toggle('bad', Boolean(programDetail.previewError));
+  node.title = programDetail.previewError || (overview?.workshop?.path ?? '');
 }
 
 /* ---------------- 运行与停止 ---------------- */
@@ -1327,6 +1355,8 @@ async function submitRun() {
     });
     return;
   }
+  const acceptanceWarning = (programDetail?.preview?.warnings ?? []).find((item) => item.code === 'COMMIT_BEFORE_VERIFY');
+  if (acceptanceWarning && !confirm(`${acceptanceWarning.message}。\n\n仍然运行？（建议先接上 acceptance 模板里的 verify 步骤）`)) return;
   let input;
   try {
     input = currentInput();

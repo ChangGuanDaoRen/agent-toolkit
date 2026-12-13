@@ -209,6 +209,36 @@ node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
   不响应 `AbortSignal` 的能力无法被强制停下，这是已知边界。
 - `map`：禁止跑 `commit` 能力（重复就是覆盖成品）；每个元素走同一套重试规则；取消不记成 `MAP_FAILED`；
   每个元素的 `usage` 都累计进 summary；失败保留元素下标与错误码。
+  进度是逐元素的：开始即 `running` 并给出 `progress`，每个元素发 `element_started` / `element_succeeded` / `element_failed`（带下标、耗时、错误码），重试时另外发 `element_retry`（第几次失败、下一次尝试、原始错误），
+  `inspect` 能直接看到已完成/成功/失败计数；并发度用步骤级 `concurrency`（1–32）或运行配置 `mapConcurrency`，默认 4，结果顺序不因并发改变。
+- 交付（`promote-file`）遇到同名文件默认不覆盖：换成 `name-v2`，并在回执里给 `renamed`/`requestedPath`；
+  `onConflict: "fail"` 直接报错；`overwrite: true` 先备份成 `.name.bak-时间戳` 再覆盖，回执给 `backup`。
+
+## 验收模板（2026-12-13）
+
+- MCP 工具 `acceptance`：不给 `type` 就列五类模板（`code`、`literature`、`data`、`document`、`image`）；给了 `type` 与 `subject` 就返回可直接接在成品之后的 `verify-data`（机械校验）与 `judge`（语义评审）步骤。
+- `subject` 写成品字段引用（如 `$steps.draft.output.text`）；图片类可传 `field:"base64"`；`reference` 给原文引用时 `judge` 会对照它判。
+- 模板里的 rubric 是可判的句子；机械项只查能机械查的（冲突标记、字数、JSON 合法、字节下限），不假装能判「写得好」。
+- `validate_program` 现在会提醒 `COMMIT_BEFORE_VERIFY`：有 `promote-file` 但前面没有 `verify` 步骤时给出警告（不拦历史工序）；面板在启动前会因此弹一次确认，确认后才跑。
+
+## 车间统计（2026-12-13）
+
+- MCP 工具 `stats { days }`：最近 N 天按能力与按模型聚合——步数、成功／失败／取消、平均耗时、平均重试次数、token、按天运行数、常见错误码。只读运行摘要，不重跑。
+- 面板接口 `GET /api/w/<车间>/stats?days=7` 给同一份数据。
+- 模型维度只统计「输出里带 `model`」的步（五个工人都会写），执行器动作没有模型可算。
+- 统计是派生数据，删掉 `data/` 里的运行目录就没了，不做持久缓存；窗口默认 7 天。
+
+## 任务级模型角色（2026-12-13）
+
+工人在工序里可以按角色选模型，而不是把模型 id 写死：
+
+```json
+{ "llm": { "url": "...", "model": "默认模型", "roles": { "extraction": "抽取模型", "judge": { "model": "评审模型" } } } }
+```
+
+- 七个角色：`general`、`reasoning`、`coding`、`vision`、`long_context`、`extraction`、`judge`；`draft`、`extract`、`judge`、`draw`、`animate` 的输入都接受 `role`。
+- 显式 `model` 优先于 `role`；角色没配报 `MODEL_ROLE_UNSET` 并列出可用角色；角色名写错报 `MODEL_ROLE_UNKNOWN`。
+- 角色只在配置里挑模型，不做自动路由：上游不可用就按原来的错误报，不悄悄换一个能力不兼容的模型。
 
 ## MCP
 
@@ -222,6 +252,7 @@ node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
 | `resume` | 续跑一次失败的运行：已成功的步骤原样继承，从断点接着跑；`patch` 可改失败步的输入 |
 | `validate_program` | 编译期检查：格式、实例、能力、引用与类型、map 限制、副作用与最终输出字段；不执行、不建 run |
 | `status` | 车间总览：最近 N 次运行的状态与步骤（本进程里正在跑的 run 也会列出来） |
+| `wait` | 等一次运行结束：本进程走完成通知，别的进程按退避读盘，不空转；超时报 `timedOut` 与当前进度 |
 | `inspect` | 查看运行状态与步骤摘要（默认只给状态、耗时、错误、输出大小；`verbose:true` 才给全文） |
 | `result` | 取结果：默认最后一步，给 `stepId` 只取那一步 |
 | `cancel` | 请求取消（不杀宿主）：看 `cancelRequested` 与 `cancelled` 的区别，确认停下用 `inspect` |
@@ -306,6 +337,8 @@ node src/panel.mjs --workshop <车间目录>   # 只看这一个
 ```
 
 **能做什么**：看所有车间、看每条工序的运行记录、按表单或 JSON 跑一条工序、停止正在跑的、按失败回执续跑、按存档重跑内联工序。
+
+面板会在选工序时先给「执行前预览」：几步、几次模型调用（map 标「至少」）、几步写盘、几步不可逆交付、最后一步产出哪些字段；预检不过就在输入区直接标出原因并禁用运行键，不用等花了钱才发现工序有问题。预览与真正跑用的是同一份 `validateProgram`。
 
 面板的写请求校验 `Origin` 与 `Host` 同源、请求体上限 2MB、不是合法 JSON 直接 400；`/api/w/<车间>/raw/<runId>/<路径>` 与静态文件都按真实路径判断包含关系（run 目录里的目录链接带不出去）。面板只监听 `127.0.0.1`，不提供登录体系。
 还不能做：工序编辑、把成品交付到车间根（要 `promote-file` 的 `to`，目前只能命令行或 MCP）、多份成品并排比；

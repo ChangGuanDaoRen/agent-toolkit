@@ -46,6 +46,7 @@ export async function run(input, ctx) {
     system: SYSTEM,
     user: parts.join(String.fromCharCode(10)),
     ...(typeof input?.model === 'string' ? { model: input.model } : {}),
+    ...(typeof input?.role === 'string' ? { role: input.role } : {}),
     ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
     config: ctx?.config,
   });
@@ -63,6 +64,8 @@ export async function run(input, ctx) {
       system: SYSTEM,
       user: [...parts, '', `上一稿 ${overshoot} 字，超过上限 ${budget} 字。删到 ${budget} 字以内，只输出正文。`].join(String.fromCharCode(10)),
       ...(typeof input?.model === 'string' ? { model: input.model } : {}),
+    ...(typeof input?.role === 'string' ? { role: input.role } : {}),
+      ...(typeof input?.role === 'string' ? { role: input.role } : {}),
       ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
       config: ctx?.config,
     });
@@ -116,6 +119,7 @@ export const contract = {
       audience: { type: 'string', description: '给谁看' },
       maxChars: { type: 'number', minimum: 1, description: '篇幅上限（字）' },
       model: { type: 'string' },
+      role: { type: 'string', enum: ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'], description: '任务级角色：按 config 的 llm.roles 选模型；显式给 model 时 model 优先' },
       maxTokens: { type: 'integer', minimum: 1 },
     },
   },

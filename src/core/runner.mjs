@@ -225,15 +225,21 @@ async function allocateRun() {
 class EventLog {
   #file;
   #seq = 0;
+  #chain = Promise.resolve();
 
   constructor(file) {
     this.#file = file;
   }
 
+  // map 会并发 emit：写成串行链，落盘顺序始终与 seq 一致，读事件的人不用自己排
   async emit(event) {
-    this.#seq += 1;
-    const line = JSON.stringify({ seq: this.#seq, at: nowIso(), ...event });
-    await fs.appendFile(this.#file, `${line}\n`, 'utf8');
+    const write = this.#chain.then(async () => {
+      this.#seq += 1;
+      const line = JSON.stringify({ seq: this.#seq, at: nowIso(), ...event });
+      await fs.appendFile(this.#file, `${line}\n`, 'utf8');
+    });
+    this.#chain = write.catch(() => {});
+    return write;
   }
 }
 
@@ -368,7 +374,7 @@ function invokeWithTimeout(capability, input, ctxBase, runSignal, timeoutMs) {
 
 // 单次尝试：能力查不到、边界不符、输入输出不合 schema 都算一次失败，交给外层判断要不要重试
 /** 一次尝试 + 按合同决定要不要补一次（map 与普通步骤共用同一套重试规则）。 */
-async function attemptWithRetry(stepDef, stepInput, ctx, runSignal, timeoutMs) {
+async function attemptWithRetry(stepDef, stepInput, ctx, runSignal, timeoutMs, onRetry) {
   let attempt = 0;
   let outcome = null;
   while (attempt < MAX_ATTEMPTS) {
@@ -376,7 +382,11 @@ async function attemptWithRetry(stepDef, stepInput, ctx, runSignal, timeoutMs) {
     runSignal?.throwIfAborted?.();
     outcome = await attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs);
     const repeatable = outcome.capability ? isRepeatable(outcome.capability.boundary) : false;
-    if (!outcome.ok && outcome.error?.retryable === true && repeatable && attempt < MAX_ATTEMPTS) continue;
+    if (!outcome.ok && outcome.error?.retryable === true && repeatable && attempt < MAX_ATTEMPTS) {
+      // 重试也要让人看见：原始失败、第几次重试、错误码分开报，别只在最后说「失败了」
+      await onRetry?.({ attempt, nextAttempt: attempt + 1, error: outcome.error });
+      continue;
+    }
     break;
   }
   return { ...outcome, attempts: attempt };
@@ -447,6 +457,9 @@ async function buildSummary(record) {
     const item = { id: step.id, capability: step.capability, status: step.status };
     if (step.inherited === true) item.inherited = true;
     if (step.mapped === true) { item.mapped = true; item.count = step.count; }
+    if (step.progress) item.progress = step.progress;
+    if (step.usage) item.usage = step.usage;
+    if (step.elementErrors) item.elementErrors = step.elementErrors;
     if (step.attempts !== undefined) item.attempts = step.attempts;
     if (step.durationMs !== undefined) item.durationMs = step.durationMs;
     if (step.error !== undefined) {
@@ -606,7 +619,14 @@ async function execute(record, program, input, options) {
           break;
         }
 
-        const results = await mapLimit(items, 4, async (element, itemIndex) => {
+        // 并发度：步骤级 concurrency 优先，其次运行配置，最后默认 4；上限 32，避免一次打爆上游
+        const requested = Number(stepDef.concurrency ?? record.config?.mapConcurrency);
+        const concurrency = Number.isFinite(requested) && requested >= 1 ? Math.min(32, Math.floor(requested)) : 4;
+        stepRecord.status = 'running';
+        stepRecord.startedAt = nowIso();
+        stepRecord.progress = { total: items.length, started: 0, running: 0, done: 0, succeeded: 0, failed: 0, startedAt: stepRecord.startedAt };
+        await events.emit({ ...base, status: 'running', mapped: true, count: items.length, progress: stepRecord.progress });
+        const results = await mapLimit(items, concurrency, async (element, itemIndex) => {
           // 取消后不再启动新的元素任务
           if (signal?.aborted) return { ok: false, cancelled: true, error: new Error('STEP_ABORTED') };
           const misses = [];
@@ -614,7 +634,30 @@ async function execute(record, program, input, options) {
           if (misses.length > 0) {
             return { ok: false, error: new Error(`REF_UNRESOLVED:${misses.map((miss) => `${miss.ref}（${miss.reason}）`).join('；')}`) };
           }
-          return attemptWithRetry(stepDef, stepInput, ctx, signal, stepTimeoutMs);
+          // 逐元素进度：开始/完成都记账，面板与 inspect 才看得出「跑到第几个了」
+          const elementStartedMs = Date.now();
+          stepRecord.progress.started += 1;
+          stepRecord.progress.running += 1;
+          await events.emit({ ...base, status: 'element_started', mapped: true, index: itemIndex, started: stepRecord.progress.started, done: stepRecord.progress.done, total: items.length });
+          const outcome = await attemptWithRetry(stepDef, stepInput, ctx, signal, stepTimeoutMs, async ({ attempt, nextAttempt, error }) => {
+            const message = String(error?.message ?? error ?? '');
+            await events.emit({
+              ...base, status: 'element_retry', mapped: true, index: itemIndex,
+              attempt, nextAttempt, error: message, errorCode: errorCodeOf(message),
+              done: stepRecord.progress.done, total: items.length,
+            });
+          });
+          stepRecord.progress.running = Math.max(0, stepRecord.progress.running - 1);
+          stepRecord.progress.done += 1;
+          if (outcome.ok) {
+            stepRecord.progress.succeeded += 1;
+            await events.emit({ ...base, status: 'element_succeeded', mapped: true, index: itemIndex, durationMs: Date.now() - elementStartedMs, attempts: outcome.attempts ?? 1, done: stepRecord.progress.done, succeeded: stepRecord.progress.succeeded, total: items.length });
+          } else {
+            stepRecord.progress.failed += 1;
+            const message = String(outcome.error?.message ?? outcome.error ?? '');
+            await events.emit({ ...base, status: 'element_failed', mapped: true, index: itemIndex, durationMs: Date.now() - elementStartedMs, error: message, errorCode: errorCodeOf(message), done: stepRecord.progress.done, failed: stepRecord.progress.failed, total: items.length });
+          }
+          return outcome;
         });
 
         stepRecord.mapped = true;
@@ -834,14 +877,33 @@ export function validateProgram(ref) {
   const effects = { net: 0, fs: 0, pure: 0 };
   const boundaries = {};
   const commits = [];
+  let modelCalls = 0;
+  let modelCallsLowerBound = false;
+  let writes = 0;
   for (const { step, capability } of executables) {
     if (!capability) continue;
+    if (capability.effect === 'net') {
+      modelCalls += 1;
+      if (step.map) modelCallsLowerBound = true;
+    }
+    if (capability.writes === true) writes += 1;
     boundaries[capability.boundary] = (boundaries[capability.boundary] ?? 0) + 1;
     effects[capability.effect] = (effects[capability.effect] ?? 0) + 1;
     if (capability.boundary === 'commit') commits.push({ step: step.id, capability: capability.id });
   }
   const last = executables[executables.length - 1];
   const outputFields = Object.keys(last?.capability?.outputSchema?.properties ?? {});
+  // 交付前先验收：有 commit 却没有在它之前的 verify 步骤，给一条提醒（不拦，历史工序可能就这么写的）
+  const warnings = [];
+  const commitIndex = program.steps.findIndex((step) => {
+    try { return getExecutable(step.capability).boundary === 'commit'; } catch { return false; }
+  });
+  if (commitIndex >= 0) {
+    const verifiedBefore = program.steps.slice(0, commitIndex).some((step) => {
+      try { return getExecutable(step.capability).boundary === 'verify'; } catch { return false; }
+    });
+    if (!verifiedBefore) warnings.push({ code: 'COMMIT_BEFORE_VERIFY', message: `第 ${commitIndex + 1} 步是 commit，但前面没有 verify 步骤；先验收再交付` });
+  }
   return {
     ok: true,
     id: program.id,
@@ -851,7 +913,12 @@ export function validateProgram(ref) {
     effects,
     boundaries,
     commits,
+    effects,
+    writes,
+    modelCalls,
+    ...(modelCallsLowerBound ? { modelCallsAtLeast: true } : {}),
     outputFields,
+    ...(warnings.length > 0 ? { warnings } : {}),
     lastStep: last?.step?.id ?? null,
   };
 }
@@ -1301,11 +1368,101 @@ export async function inspectRun(runId, options = {}) {
   return { state: summary.status, live: false, summary: options.verbose === true ? summary : trimSummary(summary) };
 }
 
+/**
+ * 等一次运行结束：本进程的 run 直接等它的完成 promise（事件驱动，不轮询）；
+ * 别的进程的 run 只能看盘，按 120ms→1s 退避读 summary.json。
+ * 超时不等于失败：返回 timedOut=true 与当前进度，让调用方决定继续等还是先干别的。
+ */
+export async function waitRun(runId, options = {}) {
+  assertRunId(runId);
+  await ensureRecovered();
+  const startedMs = Date.now();
+  const asked = Number(options.timeoutMs);
+  const timeoutMs = Number.isFinite(asked) ? Math.max(0, Math.min(60_000, asked)) : 30_000;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const record = runs.get(runKeyOf(runId));
+
+  const finish = async (timedOut) => ({
+    waitedMs: Date.now() - startedMs,
+    timedOut,
+    ...(await inspectRun(runId)),
+  });
+
+  if (record) {
+    if (record.summary || record.status !== 'running') return finish(false);
+    if (timeoutMs === 0) return finish(true);
+    if (record.done) {
+      await Promise.race([record.done.catch(() => {}), sleep(timeoutMs)]);
+      return finish(!record.summary && record.status === 'running');
+    }
+    // 没有 done（理论上不会发生）时退化成读盘循环
+  }
+
+  // 跨进程：读 summary.json，退避轮询；已结束就立刻回
+  let delay = 120;
+  for (;;) {
+    const summary = await summaryFromDisk(runId).catch(() => null);
+    if (summary && summary.status !== 'running') return finish(false);
+    const left = timeoutMs - (Date.now() - startedMs);
+    if (left <= 0) return finish(true);
+    await sleep(Math.min(delay, left));
+    delay = Math.min(1000, Math.round(delay * 1.5));
+  }
+}
+
 function trimSummary(summary) {
   return {
     ...summary,
     steps: summary.steps.map((step) => ({ ...step, output: summarizeOutput(step.output) })),
   };
+}
+
+/** 两次运行的并列对比：逐步状态、耗时、错误与可读输出；不判断谁更好，只摆事实。 */
+export async function compareRuns(runA, runB) {
+  assertRunId(runA);
+  assertRunId(runB);
+  await ensureRecovered();
+  const [left, right] = await Promise.all([getSummary(runA), getSummary(runB)]);
+  const textOf = (value) => {
+    if (value === undefined || value === null) return '';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'object') {
+      const preferred = ['text', 'data', 'svg', 'path', 'ok'];
+      for (const key of preferred) {
+        if (typeof value[key] === 'string') return value[key];
+      }
+      return JSON.stringify(value);
+    }
+    return String(value);
+  };
+  const collect = async (summary) => {
+    const steps = [];
+    for (const step of summary.steps ?? []) {
+      let output = step.output;
+      if (step.status === 'succeeded') {
+        const result = await getResult(summary.runId, { stepId: step.id }).catch(() => null);
+        if (result && result.output !== undefined) output = result.output;
+      }
+      steps.push({
+        id: step.id,
+        capability: step.capability,
+        status: step.status,
+        durationMs: step.durationMs ?? null,
+        attempts: step.attempts ?? 1,
+        error: step.error ?? '',
+        outputText: textOf(output).slice(0, 2000),
+      });
+    }
+    return { runId: summary.runId, programId: summary.programId, status: summary.status, usage: summary.usage ?? null, steps };
+  };
+  const [a, b] = await Promise.all([collect(left), collect(right)]);
+  const ids = [...new Set([...a.steps.map((step) => step.id), ...b.steps.map((step) => step.id)])];
+  const rows = ids.map((id) => ({
+    id,
+    a: a.steps.find((step) => step.id === id) ?? null,
+    b: b.steps.find((step) => step.id === id) ?? null,
+  }));
+  return { a, b, rows };
 }
 
 /** 取最后一步的结果：成功给 output（大输出已还原），失败给 error。 */

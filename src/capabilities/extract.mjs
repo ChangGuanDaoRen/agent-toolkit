@@ -48,6 +48,7 @@ export async function run(input, ctx) {
     user: parts.join(String.fromCharCode(10)),
     ...(schema ? { schema } : {}),
     ...(typeof input?.model === 'string' ? { model: input.model } : {}),
+    ...(typeof input?.role === 'string' ? { role: input.role } : {}),
     ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
     config: ctx?.config,
   });
@@ -102,6 +103,7 @@ export const contract = {
       maxPoints: { type: 'number', minimum: 1, description: '条数上限（只在没给 schema 时生效）' },
       schema: { type: 'object', description: '结构化抽取用的 JSON Schema；给了就输出符合它的 JSON 值，不走「一行一条」' },
       model: { type: 'string' },
+      role: { type: 'string', enum: ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'], description: '任务级角色：按 config 的 llm.roles 选模型；显式给 model 时 model 优先' },
       maxTokens: { type: 'integer', minimum: 1 },
     },
   },

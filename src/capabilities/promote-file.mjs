@@ -67,13 +67,52 @@ export async function run(input, ctx) {
   }
 
   await fsp.mkdir(path.dirname(target), { recursive: true });
-  await fsp.writeFile(target, buf, { signal: ctx?.signal });
+
+  // 交付冲突：默认不覆盖。以前同名交付直接写，用户的工作区成果被默默盖掉。
+  //   version（默认）：换成 name-v2、name-v3……，原文件不动
+  //   fail：直接报 FILE_EXISTS，让调用方决定
+  //   overwrite：先备份旧文件（同目录 .bak-时间戳），再写
+  const conflict = typeof input?.overwrite === 'boolean' && input.overwrite === true
+    ? 'overwrite'
+    : (input?.onConflict === 'fail' ? 'fail' : (input?.onConflict === 'overwrite' ? 'overwrite' : 'version'));
+  const existing = await fsp.stat(target).catch(() => null);
+  let finalTarget = target;
+  let backup = null;
+  let renamed = false;
+  if (existing) {
+    if (conflict === 'fail') {
+      const err = new Error(`FILE_EXISTS:${target}（要替换就传 overwrite: true；要留旧文件就换成别的名字）`);
+      err.retryable = false;
+      throw err;
+    }
+    if (conflict === 'version') {
+      const parsed = path.parse(target);
+      for (let version = 2; version <= 999; version += 1) {
+        const candidate = path.join(parsed.dir, `${parsed.name}-v${version}${parsed.ext}`);
+        if (!(await fsp.stat(candidate).catch(() => null))) { finalTarget = candidate; break; }
+      }
+      if (finalTarget === target) {
+        const err = new Error(`FILE_EXISTS:${target}（同名版本已到 v999，请给一个明确的 to）`);
+        err.retryable = false;
+        throw err;
+      }
+      renamed = true;
+    } else {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      backup = path.join(path.dirname(target), `.${path.basename(target)}.bak-${stamp}`);
+      await fsp.copyFile(target, backup);
+    }
+  }
+
+  await fsp.writeFile(finalTarget, buf, { signal: ctx?.signal });
 
   return {
-    path: target,
+    path: finalTarget,
     root,
     bytes: buf.length,
     sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    ...(renamed ? { renamed: true, requestedPath: target } : {}),
+    ...(backup ? { backup } : {}),
   };
 }
 
@@ -91,6 +130,8 @@ export const contract = {
       path: { type: 'string', description: '暂存区里的文件（相对 stagingDir 或 staging 内的绝对路径）' },
       name: { type: 'string', description: '交付文件名/相对路径，可带子目录；缺省用源文件名' },
       to: { type: 'string', description: '交付到车间里的哪个位置（相对车间根）；缺省用 name 落在车间根' },
+      onConflict: { type: 'string', enum: ['version', 'fail', 'overwrite'], description: '同名文件怎么办：version（默认，换 name-v2）| fail（报 FILE_EXISTS）| overwrite（先备份再覆盖）' },
+      overwrite: { type: 'boolean', description: '等价 onConflict=overwrite：先备份旧文件再覆盖' },
     },
   },
   outputSchema: {
@@ -102,6 +143,9 @@ export const contract = {
       root: { type: 'string', enum: ['workshop', 'output'] },
       bytes: { type: 'number', minimum: 0 },
       sha256: { type: 'string' },
+      renamed: { type: 'boolean', description: '同名冲突时改成了带版本号的名字' },
+      requestedPath: { type: 'string', description: '原本要交付到的路径（renamed 时给出）' },
+      backup: { type: 'string', description: '覆盖旧文件前的备份路径' },
     },
   },
   run,

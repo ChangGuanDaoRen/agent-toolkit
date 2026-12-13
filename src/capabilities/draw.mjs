@@ -38,6 +38,7 @@ export async function run(input, ctx) {
     system: SYSTEM,
     user,
     ...(typeof input?.model === 'string' ? { model: input.model } : {}),
+    ...(typeof input?.role === 'string' ? { role: input.role } : {}),
     ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
     config: ctx?.config,
   });
@@ -72,6 +73,7 @@ export const contract = {
       height: { type: 'number', minimum: 1, description: '画布高，默认 600' },
       style: { type: 'string', description: '风格偏好，可省' },
       model: { type: 'string' },
+      role: { type: 'string', enum: ['general', 'reasoning', 'coding', 'vision', 'long_context', 'extraction', 'judge'], description: '任务级角色：按 config 的 llm.roles 选模型；显式给 model 时 model 优先' },
       maxTokens: { type: 'integer', minimum: 1 },
     },
   },
