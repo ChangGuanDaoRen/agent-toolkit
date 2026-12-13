@@ -1,0 +1,7 @@
+{
+  "llm": {
+    "baseUrl": "https://relay.example.com/v1",
+    "model": "model-name",
+    "key": "sk-..."
+  }
+}

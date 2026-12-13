@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f1e1b'/%3E%3Cpath d='M8 11h16M8 16h16M8 21h10' stroke='%23efebe0' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/panel.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>车间控制台 · my-workshop</title>
+</head>
+<body>
+  <!-- 车间总览（照 my-agent 的委员会控制台）：数字卡 + 搜索 + 车间方框网格 + 最近运行 -->
+  <div class="overview" id="consolePage">
+    <div class="overview-head">
+      <div>
+        <h1>车间控制台</h1>
+        <div class="sub">本机所有车间。点一个车间进去看它的工序与运行；右侧「刷新」重新扫一遍目录。</div>
+      </div>
+      <div class="grow"></div>
+      <button class="btn ghost" id="consoleRefresh">刷新</button>
+    </div>
+
+    <div class="stats" id="stats"></div>
+
+    <div class="search-box">
+      <input id="search" type="search" placeholder="搜车间与工序：名字、路径、工序 id（Ctrl+K）" autocomplete="off" aria-label="搜车间与工序">
+      <div class="search-hits hidden" id="searchHits"></div>
+    </div>
+
+    <div class="section-title"><h2>车间</h2><span class="hint" id="wsHint"></span></div>
+    <div class="member-grid" id="members"></div>
+
+    <div class="section-title"><h2>最近运行</h2><span class="hint">所有车间最近的运行，点一条直接进那条工序</span></div>
+    <div class="feed" id="feed"></div>
+
+    <div class="section-title"><h2>运行状态</h2><span class="hint">面板与今天的运行概况</span></div>
+    <div class="runtime" id="runtime"></div>
+  </div>
+
+  <!-- 车间页（照委员页）：侧栏工序列表 + 中栏工序的对话 -->
+  <div class="frame" id="framePage" hidden>
+    <aside class="side" id="side"></aside>
+    <div class="handle" id="handle" title="拖动调侧栏宽；双击复位"></div>
+    <main class="center">
+      <header class="head" id="head"></header>
+      <div class="live" id="live"></div>
+      <div class="cbody">
+        <div class="cscroll" id="scroll">
+          <div class="column" id="transcript"></div>
+          <div class="composer" id="composer">
+            <div class="ccard">
+              <div class="input-head" id="inputHead"></div>
+              <div class="input-fields" id="inputFields"></div>
+              <div class="cbar">
+                <div class="left" id="cbarLeft"></div>
+                <div class="right" id="cbarRight"></div>
+              </div>
+            </div>
+            <div class="cusage" id="cusage" title=""></div>
+          </div>
+          <button class="tobottom" id="tobottom" title="回到底部">↓</button>
+        </div>
+      </div>
+    </main>
+  </div>
+  <div class="scrim hidden" id="scrim"></div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/assets/panel.js"></script>
+</body>
+</html>

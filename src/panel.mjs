@@ -1,0 +1,578 @@
+#!/usr/bin/env node
+// my-workshop 面板（2026-12-13 第四版：界面照 my-agent，车间类比委员、工序类比对话）。
+// 一个进程看多个车间：每个车间＝一个目录（数据在 <车间>/.my-workshop 或 <车间>/data），
+// 程序在 <车间>/programs。请求串行进出，因为 service 的数据根与程序根都来自环境变量。
+//   node src/panel.mjs [--port 8791] [--workshop <dir>]   # 给了 --workshop 就只列它一个
+// 只开在 127.0.0.1；零依赖。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { describeInputs } from './core/program-inputs.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT = path.dirname(HERE);
+const PUBLIC = path.join(PROJECT, 'public');
+
+function argValue(argv, name) {
+  const at = argv.indexOf(name);
+  return at < 0 ? '' : String(argv[at + 1] ?? '');
+}
+
+const port = Number(argValue(process.argv.slice(2), '--port') || 8791) || 8791;
+const HOST = '127.0.0.1';
+const workshopArg = argValue(process.argv.slice(2), '--workshop');
+
+// 车间＝有自己 workshop 文件夹的目录（2026-12-13）：扫已知根目录下的 `.my-workshop`（运行数据）
+// 或 `data/runs`（本工具自己那种），不手写清单。
+// 扫哪些根目录由 MY_WORKSHOP_SCAN_ROOTS 指定（分号或逗号分隔，可以给多个）；
+// 不给就只扫仓库自身与桌面，别人克隆下来不会去翻作者机器上的私人目录。
+const SCAN_ROOTS = (process.env.MY_WORKSHOP_SCAN_ROOTS ?? [PROJECT, path.join(os.homedir(), 'Desktop')].join(';'))
+  .split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'temp']);
+
+function slugOf(dir) {
+  return path.basename(dir).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-|-$/g, '') || 'workshop';
+}
+
+function dataRootOf(dir) {
+  const own = path.join(dir, '.my-workshop');
+  if (fs.existsSync(own)) return own;
+  const plain = path.join(dir, 'data');
+  if (fs.existsSync(path.join(plain, 'runs'))) return plain;
+  return own;
+}
+
+/** 自动发现：往上数三层，碰到 `.my-workshop` 就算一个车间；本工具自己的 data/runs 也算。 */
+function discoverWorkshops() {
+  const out = [];
+  const seen = new Set();
+  const push = (dir, name) => {
+    const dataRoot = dataRootOf(dir);
+    const hasRuns = fs.existsSync(path.join(dataRoot, 'runs'));
+    const hasPrograms = fs.existsSync(path.join(dir, 'programs'));
+    if (!hasRuns && !hasPrograms) return;
+    const id = slugOf(dir);
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({ id, name: name ?? path.basename(dir), path: dir, dataRoot, programsDir: path.join(dir, 'programs') });
+  };
+  push(PROJECT, 'my-workshop');
+  const walk = (dir, depth) => {
+    if (depth < 0) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.name === '.my-workshop') { push(dir); continue; }
+      if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      walk(full, depth - 1);
+    }
+  };
+  for (const root of SCAN_ROOTS) walk(root, 3);
+  return out;
+}
+
+function loadWorkshops() {
+  const custom = path.join(PROJECT, 'workshops.json');
+  let items = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(custom, 'utf8'));
+    if (Array.isArray(parsed) && parsed.length) items = parsed;
+  } catch { /* 没有自定义清单就自动发现 */ }
+  if (!items) return discoverWorkshops();
+  return items.flatMap((item) => {
+    const dir = path.resolve(String(item.path ?? ''));
+    if (!fs.existsSync(dir)) return [];
+    return [{ id: String(item.id ?? slugOf(dir)), name: String(item.name ?? path.basename(dir)), path: dir, dataRoot: dataRootOf(dir), programsDir: path.join(dir, 'programs') }];
+  });
+}
+
+const workshops = loadWorkshops();
+const byId = new Map(workshops.map((item) => [item.id, item]));
+if (workshopArg !== '') {
+  // 单车间模式：--workshop 就是要「只看这一个」，不管它是否也已经出现在自动发现的结果里。
+  // （旧写法是「给了一个已经发现的目录就照样列全部」，与 README 写的「只看这一个」相反。）
+  const dir = path.resolve(workshopArg);
+  if (!fs.existsSync(dir)) {
+    console.error(`--workshop 指的目录不存在：${dir}`);
+    process.exit(1);
+  }
+  const single = { id: slugOf(dir), name: path.basename(dir), path: dir, dataRoot: dataRootOf(dir), programsDir: path.join(dir, 'programs') };
+  workshops.length = 0;
+  workshops.push(single);
+  byId.clear();
+  byId.set(single.id, single);
+}
+if (!workshops.length) {
+  console.error('没有可用的车间（目录里要有 programs/ 或 data/runs）');
+  process.exit(1);
+}
+
+const service = await import('./core/service.mjs');
+
+/* ---------------- 串行请求：service 的数据根与程序根都来自环境变量，切车间必须一个一个来 ---------------- */
+
+let chain = Promise.resolve();
+// 工序表重装的冷却：面板每几百毫秒刷一次接口，重装一次要读几十个程序文件。
+// 1500ms 内复用上一次结果；起跑、显式刷新、以及上次装载有错时强制重装。
+const PROGRAMS_TTL_MS = 1500;
+function inWorkshop(id, fn, { reload = false } = {}) {
+  const ws = byId.get(id);
+  const run = async () => {
+    if (!ws) throw new Error(`没有这个车间：${id}`);
+    process.env.MY_WORKSHOP_WORKSHOP_DIR = ws.path;
+    process.env.MY_WORKSHOP_DATA_DIR = ws.dataRoot;
+    process.env.MY_WORKSHOP_PROGRAMS_DIR = ws.programsDir;
+    // 工序表是进程内一张全局 Map，而车间可以各带一份 programs/：
+    // 每处理一个车间就按「全局库 + 这个车间」重新装一次，别把 A 的工序当 B 的。
+    const stale = !ws.programsLoadedAt || Date.now() - ws.programsLoadedAt > PROGRAMS_TTL_MS;
+    if (reload || stale || (ws.programErrors ?? []).length > 0) {
+      ws.programErrors = await service.reloadPrograms().catch((error) => [{ program: '(装载)', error: String(error?.message ?? error) }]);
+      ws.programsLoadedAt = Date.now();
+    }
+    return fn(ws);
+  };
+  const next = chain.then(run, run);
+  chain = next.catch(() => {});
+  return next;
+}
+
+/** 字段说明与必填从能力合同里取：contract.inputSchema.properties[字段] 的 description 与 required。 */
+function fieldLookup() {
+  const cache = new Map();
+  return (capabilityId, field) => {
+    if (typeof capabilityId !== 'string' || typeof field !== 'string') return null;
+    let contract = cache.get(capabilityId);
+    if (contract === undefined) {
+      try {
+        contract = service.describeOne(capabilityId, 'full');
+      } catch {
+        contract = null;
+      }
+      cache.set(capabilityId, contract);
+    }
+    const prop = contract?.inputSchema?.properties?.[field];
+    if (!prop) return null;
+    return {
+      type: typeof prop.type === 'string' ? prop.type : undefined,
+      description: typeof prop.description === 'string' ? prop.description : '',
+      required: (contract.inputSchema.required ?? []).includes(field),
+    };
+  };
+}
+
+/* ---------------- 工序清单：可运行的工装 + 只在运行存档里出现过的工序 ---------------- */
+
+function runsDirOf(ws) {
+  return path.join(ws.dataRoot, 'runs');
+}
+
+function recentRunIds(ws, limit = 200) {
+  try {
+    return fs.readdirSync(runsDirOf(ws)).filter((name) => name.startsWith('run-')).sort().reverse().slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+/** 从运行存档里取这条工序当时的 steps（内联工序只存在 run 目录里）。 */
+function archivedSteps(ws, programId, runIds = recentRunIds(ws)) {
+  for (const runId of runIds) {
+    try {
+      const program = JSON.parse(fs.readFileSync(path.join(runsDirOf(ws), runId, 'program.json'), 'utf8'));
+      if (program?.id === programId && Array.isArray(program.steps) && program.steps.length) {
+        return { program, runId };
+      }
+    } catch { /* 老 run 没留程序 */ }
+  }
+  return null;
+}
+
+/**
+ * 一道工序现在能不能跑、几步、从哪来：
+ *   installed  本车间 programs/ 里有工装文件（可改、可跑）
+ *   archived   只在某次运行的存档里（照样能按存档再跑一次）
+ */
+function programCatalog(ws, runs) {
+  const latest = new Map();
+  for (const run of runs) {
+    if (run.programId && !latest.has(run.programId)) latest.set(run.programId, run);
+  }
+  const installed = service.describePrograms().map((program) => ({
+    id: program.id,
+    title: program.title ?? '',
+    steps: program.steps,
+    source: 'installed',
+    last: latest.get(program.id) ?? null,
+  }));
+  const known = new Set(installed.map((program) => program.id));
+  for (const [programId, run] of latest) {
+    if (!programId || known.has(programId)) continue;
+    // 只读「最近一次跑过这条工序」的那份存档：以前为每条存档工序都从头扫一遍 run 目录，
+    // 工序一多，一次 overview 就要读上千个文件。
+    const archived = archivedSteps(ws, programId, [run.runId]);
+    installed.push({
+      id: programId,
+      title: '',
+      steps: archived?.program.steps.length ?? 0,
+      source: archived ? 'archived' : 'unknown',
+      last: run,
+    });
+  }
+  const timeOf = (program) => String(program.last?.startedAt ?? '');
+  return installed.sort((a, b) => {
+    const byTime = timeOf(b).localeCompare(timeOf(a));
+    if (byTime !== 0) return byTime;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/* ---------------- 静态文件：每次现读、no-cache ---------------- */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+};
+
+function sendStatic(res, file) {
+  try {
+    const body = fs.readFileSync(file);
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
+      'cache-control': 'no-cache',
+      'content-length': body.length,
+    });
+    res.end(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res, data, code = 200) {
+  const body = Buffer.from(JSON.stringify(data ?? null));
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache', 'content-length': body.length });
+  res.end(body);
+}
+
+/* ---------------- 一条 SSE：所有车间的事件都推，页面按当前车间筛 ---------------- */
+
+const clients = new Set();
+function broadcast(payload) {
+  const line = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of clients) {
+    try { res.write(line); } catch { clients.delete(res); }
+  }
+}
+
+const offsets = new Map();
+const summarySeen = new Map();
+
+function tailAll() {
+  for (const ws of workshops) {
+    const runsDir = runsDirOf(ws);
+    let dirs = [];
+    try { dirs = fs.readdirSync(runsDir).filter((name) => name.startsWith('run-')); } catch { continue; }
+    for (const runId of dirs) {
+      const dir = path.join(runsDir, runId);
+      const eventsFile = path.join(dir, 'logs', 'events.jsonl');
+      let stat = null;
+      try { stat = fs.statSync(eventsFile); } catch { /* 还没写 */ }
+      if (stat) {
+        const from = offsets.get(eventsFile) ?? 0;
+        if (stat.size > from) {
+          let chunk = '';
+          try {
+            const fd = fs.openSync(eventsFile, 'r');
+            const buf = Buffer.alloc(stat.size - from);
+            fs.readSync(fd, buf, 0, buf.length, from);
+            fs.closeSync(fd);
+            chunk = buf.toString('utf8');
+          } catch { chunk = ''; }
+          offsets.set(eventsFile, stat.size);
+          for (const line of chunk.split(String.fromCharCode(10))) {
+            if (!line.trim()) continue;
+            try { broadcast({ type: 'event', ws: ws.id, runId, event: JSON.parse(line) }); } catch { /* 半行下次再读 */ }
+          }
+        }
+      }
+      const summaryFile = path.join(dir, 'logs', 'summary.json');
+      try {
+        const mtime = fs.statSync(summaryFile).mtimeMs;
+        if (summarySeen.get(summaryFile) !== mtime) {
+          const first = summarySeen.get(summaryFile) === undefined;
+          summarySeen.set(summaryFile, mtime);
+          if (!first) broadcast({ type: 'run', ws: ws.id, runId });
+        }
+      } catch { /* 还没摘要 */ }
+    }
+  }
+}
+setInterval(tailAll, 400).unref?.();
+
+/* ---------------- 路由 ---------------- */
+
+function runDirOf(ws, runId) {
+  if (!/^run-[A-Za-z0-9._-]+$/.test(runId)) throw new Error('runId 形状不对');
+  const runsRoot = runsDirOf(ws);
+  const dir = path.join(runsRoot, runId);
+  if (!dir.startsWith(runsRoot)) throw new Error('越界');
+  return dir;
+}
+
+const inputCache = new Map();
+function readInputOf(ws, runId) {
+  const file = path.join(runDirOf(ws, runId), 'input', 'input.json');
+  try {
+    const stat = fs.statSync(file);
+    const hit = inputCache.get(file);
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.value;
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (inputCache.size > 600) inputCache.clear();
+    inputCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  return JSON.parse(text);
+}
+
+async function handleApi(req, url, res) {
+  const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
+
+  if (url.pathname === '/api/workshops' || url.pathname === '/api/console') {
+    // 显式刷新顺带把「进程已经没了、没留下 summary」的 run 补成 abandoned；
+    // ensureRecovered 一个进程只补一次，长时间开着的面板得靠这个手动补。
+    const recover = url.searchParams.get('recover') === '1';
+    if (recover) {
+      for (const ws of workshops) {
+        await inWorkshop(ws.id, () => service.recoverRuns(), { reload: false }).catch(() => []);
+      }
+    }
+    const rows = [];
+    const recent = [];
+    const today = { runs: 0, failed: 0, running: 0 };
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+
+    for (const ws of workshops) {
+      const row = { id: ws.id, name: ws.name, path: ws.path, programs: [], programErrors: [], runs: 0, todayRuns: 0, lastStatus: null, lastAt: null };
+      try {
+        row.runs = recentRunIds(ws, 1000).length;
+        // 今日读数要覆盖全天，不能被「最近 8 次」截断：读最近 120 次的摘要。
+        const { runs, programs } = await inWorkshop(ws.id, async () => {
+          const listed = (await service.listRuns(120)).runs ?? [];
+          return { runs: listed, programs: programCatalog(ws, listed) };
+        });
+        row.programs = programs;
+        row.programErrors = ws.programErrors ?? [];
+        row.lastStatus = runs[0]?.status ?? null;
+        row.lastAt = runs[0]?.startedAt ?? null;
+        for (const run of runs) {
+          const at = Date.parse(run.startedAt ?? '');
+          if (!Number.isFinite(at) || at < startOfDay.getTime()) continue;
+          today.runs += 1;
+          row.todayRuns += 1;
+          if (run.status === 'failed') today.failed += 1;
+          if (run.status === 'running') today.running += 1;
+        }
+        for (const run of runs.slice(0, 8)) {
+          recent.push({ ws: ws.id, wsName: ws.name, runId: run.runId, programId: run.programId, status: run.status, steps: (run.steps ?? []).length, startedAt: run.startedAt });
+        }
+      } catch { /* 读不到就留 0，不拦整页 */ }
+      rows.push(row);
+    }
+
+    recent.sort((a, b) => String(b.startedAt ?? '').localeCompare(String(a.startedAt ?? '')));
+    if (url.pathname === '/api/console') {
+      sendJson(res, { workshops: rows, recent: recent.slice(0, 12), today });
+    } else {
+      sendJson(res, { workshops: rows });
+    }
+    return true;
+  }
+
+  if (req.method === 'POST' && parts[1] === 'w' && parts[2]) {
+    const wsId = decodeURIComponent(parts[2]);
+    const action = parts[3];
+    const body = await readJsonBody(req);
+    if (action === 'run') {
+      const programId = String(body.program ?? '');
+      const out = await inWorkshop(wsId, async (ws) => {
+        let ref = programId;
+        try {
+          service.describeProgramOne(programId);
+        } catch {
+          // 内联工序没有工装文件，按它最近一次运行的存档再跑一次（存档里是当时的完整 steps）
+          const archived = archivedSteps(ws, programId);
+          if (!archived) throw new Error(`UNKNOWN_PROGRAM:${programId}`);
+          ref = archived.program;
+        }
+        return service.startRun(ref, body.input ?? {});
+      }, { reload: true });
+      sendJson(res, { runId: out.runId });
+      return true;
+    }
+    if (action === 'resume') {
+      const out = await inWorkshop(wsId, () => service.resumeRun(String(body.runId ?? ''), body.patch ? { patch: body.patch } : {}));
+      sendJson(res, { runId: out.runId });
+      return true;
+    }
+    if (action === 'cancel') {
+      const out = await inWorkshop(wsId, () => service.cancelRun(String(body.runId ?? '')));
+      sendJson(res, out);
+      return true;
+    }
+    sendJson(res, { error: '没有这个动作' }, 404);
+    return true;
+  }
+
+  if (url.pathname === '/api/events') {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+    res.write(': connected\n\n');
+    clients.add(res);
+    const timer = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* close 处理 */ } }, 25000);
+    timer.unref?.();
+    res.on('close', () => { clearInterval(timer); clients.delete(res); });
+    return true;
+  }
+
+  if (parts[1] !== 'w' || !parts[2]) return false;
+  const wsId = decodeURIComponent(parts[2]);
+  const rest = parts.slice(3);
+
+  if (rest[0] === 'overview') {
+    const reload = url.searchParams.get('refresh') === '1';
+    sendJson(res, await inWorkshop(wsId, async (ws) => {
+      const runs = await service.listRuns(60);
+      return {
+        workshop: { id: ws.id, name: ws.name, path: ws.path, dataRoot: ws.dataRoot, programsDir: ws.programsDir },
+        programs: programCatalog(ws, runs.runs ?? []),
+        programErrors: ws.programErrors ?? [],
+        capabilities: service.describeCapabilities(),
+        // 每次运行的输入一并带上：前端画对话时不用再为每条运行多要一次接口。
+        runs: (runs.runs ?? []).map((run) => ({ ...run, input: readInputOf(ws, run.runId) })),
+      };
+    }, { reload }));
+    return true;
+  }
+
+  // 一条工序的详情：步骤、要人给哪些输入、上次的输入。前端靠这个把 JSON 手写换成表单。
+  if (rest[0] === 'program' && rest[1]) {
+    const programId = decodeURIComponent(rest[1]);
+    sendJson(res, await inWorkshop(wsId, async (ws) => {
+      let title = '';
+      let steps = [];
+      let source = 'installed';
+      try {
+        const program = service.describeProgramOne(programId);
+        title = program.title ?? '';
+        steps = program.steps ?? [];
+      } catch {
+        const archived = archivedSteps(ws, programId);
+        if (!archived) throw new Error(`UNKNOWN_PROGRAM:${programId}`);
+        title = archived.program.manifest?.title ?? '';
+        steps = archived.program.steps ?? [];
+        source = 'archived';
+      }
+      const runs = await service.listRuns(60);
+      const latest = (runs.runs ?? []).find((run) => run.programId === programId) ?? null;
+      const lastInput = latest ? readInputOf(ws, latest.runId) : null;
+      return {
+        id: programId,
+        title,
+        source,
+        steps,
+        inputs: describeInputs(steps, lastInput ?? {}, fieldLookup()),
+        lastInput: lastInput ?? {},
+        lastRunId: latest?.runId ?? null,
+        runs: (runs.runs ?? []).filter((run) => run.programId === programId).length,
+      };
+    }, { reload: true }));
+    return true;
+  }
+
+  if (rest[0] === 'run' && rest[1]) {
+    // verbose=1 给完整步骤输出：面板要显示成稿全文，不能拿被截到 200 字的摘要顶。
+    const verbose = url.searchParams.get('verbose') === '1';
+    sendJson(res, await inWorkshop(wsId, (ws) => service.inspectRun(decodeURIComponent(rest[1]), { verbose })));
+    return true;
+  }
+
+  if (rest[0] === 'input' && rest[1]) {
+    await inWorkshop(wsId, async (ws) => {
+      try {
+        const base = runDirOf(ws, decodeURIComponent(rest[1]));
+        const text = fs.readFileSync(path.join(base, 'input', 'input.json'), 'utf8');
+        sendJson(res, { input: JSON.parse(text) });
+      } catch (error) {
+        sendJson(res, { input: null, error: String(error?.message ?? error) });
+      }
+    });
+    return true;
+  }
+
+  if (rest[0] === 'raw' && rest[1]) {
+    const rel = decodeURIComponent(rest.slice(2).join('/'));
+    await inWorkshop(wsId, async (ws) => {
+      const base = runDirOf(ws, decodeURIComponent(rest[1]));
+      const full = path.resolve(base, rel);
+      if (!full.startsWith(base + path.sep)) { sendJson(res, { error: '越界' }, 400); return; }
+      try {
+        const text = fs.readFileSync(full, 'utf8');
+        sendJson(res, { path: path.relative(base, full).split(path.sep).join('/'), text });
+      } catch (error) {
+        sendJson(res, { error: String(error?.message ?? error) }, 404);
+      }
+    });
+    return true;
+  }
+
+  return false;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${HOST}:${port}`);
+  try {
+    if (url.pathname.startsWith('/api/')) {
+      const handled = await handleApi(req, url, res);
+      if (!handled) sendJson(res, { error: '没有这个接口' }, 404);
+      return;
+    }
+    if (url.pathname.startsWith('/assets/')) {
+      const file = path.resolve(PUBLIC, `.${url.pathname}`);
+      if (file.startsWith(PUBLIC) && sendStatic(res, file)) return;
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('not found');
+      return;
+    }
+    if (sendStatic(res, path.join(PUBLIC, 'index.html'))) return;
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('public/index.html 不见了');
+  } catch (error) {
+    sendJson(res, { error: String(error?.message ?? error) }, 500);
+  }
+});
+
+server.listen(port, HOST, () => {
+  console.log(`my-workshop 面板：http://${HOST}:${port}`);
+  for (const ws of workshops) console.log(`  车间 ${ws.id}：${ws.path}（数据 ${ws.dataRoot}）`);
+});

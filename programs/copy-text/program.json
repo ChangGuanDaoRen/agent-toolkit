@@ -1,0 +1,15 @@
+{
+  "steps": [
+    { "id": "read", "capability": "read-file", "input": { "path": "$input.from" } },
+    { "id": "decode", "capability": "decode-text", "input": { "base64": "$steps.read.output.base64" } },
+    {
+      "id": "encode",
+      "capability": "write-file",
+      "input": {
+        "path": "$input.to",
+        "base64": "$steps.read.output.base64"
+      }
+    },
+    { "id": "deliver", "capability": "promote-file", "input": { "path": "$input.to", "name": "$input.to" } }
+  ]
+}

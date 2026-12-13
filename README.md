@@ -1,0 +1,403 @@
+# my-workshop
+
+车间工具箱：把「一次模型调用 / 一次文件操作」做成带输入输出合同的单步函数（能力），
+再由一组 JSON 步骤组成程序（工序），在一个独立进程里跑完，产出可验收的结果。
+
+设计前提：**执行体独立于任何会话**。程序跑在 `node src/main.mjs run ...` 这个进程里，
+会话（委员）只负责组工序、启动、看回执；杀会话不影响车间目录，也不影响已在跑的 run。
+
+## 目录
+
+```
+src/core/        registry（能力/程序名册）、policy（边界与效果）、validate（schema）、runner（执行）、service（对外入口）
+src/capabilities/ 十四个内置能力
+programs/        程序（工序）：一个目录一个程序，manifest.json + program.json
+data/runs/<runId>/    input/ staging/ logs/ run.json
+data/output/<runId>/  成品区
+```
+
+`data/` 是运行产物，已 gitignore。
+
+## 能力合同
+
+每个能力必须声明：
+
+| 字段 | 取值 | 作用 |
+|---|---|---|
+| `boundary` | `observe` / `transform` / `produce` / `verify` / `commit` | 准不准写、准写哪个目录 |
+| `effect` | `pure` / `fs` / `net` | 碰不碰文件/网络；与重试、计量有关 |
+| `writes` | boolean | 必须与 boundary 自洽 |
+| `reversible` | boolean | 效果能不能撤销（commit 一律 false） |
+| `timeoutMs` | 正整数，可选 | 单步超时，缺省 300s |
+| `inputSchema` / `outputSchema` | 本工程支持的 schema 子集 | 调用前后各校验一次 |
+
+边界规则（执行期真的会挡）：
+
+- `observe` / `transform` / `verify` 不许写。
+- `produce` 只能写 `ctx.stagingDir`。
+- `commit` 只能写 `ctx.outputDir`，或（给了 `to` 时）`ctx.workshopDir` 之内；effect 必须是 `fs`。
+
+**重试规则**：只有 `commit` 不可重复。其余能力遇到 `error.retryable === true` 补一次尝试。
+`commit` 重复就是覆盖成品，所以它永不重试。
+
+## 五个基函数
+
+一步工作拆到底只有五种信息流动：
+
+| 基函数 | 干什么 | 确定 | 要模型 | 对应 |
+|---|---|---|---|---|
+| 取 | 世界 → 数据 | 是 | 否 | 动作 `read-file` |
+| 化 | 数据 → 数据 | 是 | 否 | 动作 `decode-text` / `encode-text` / `fill-template` / `strip-fence` / `split-lines` |
+| 判 | 数据 → 裁决 | 机械确定、模型判不确定 | 可选 | 动作 `verify-data` + 函数 `judge` |
+| 生 | 数据 → 新数据 | 否 | 是 | 函数 `extract` / `draft` / `draw` / `animate` |
+| 交 | 数据 → 世界 | 是 | 否 | 动作 `write-file` / `promote-file` |
+
+**函数与动作的界线**：函数＝内含一次模型调用的工人（只有五个），由委员挑；动作＝执行器的读写/编码/拼接，不占工人名额。工序里两者都写，但只有函数需要「挑」。
+
+高级函数（提炼、成稿、验收、比对、汇总、校对）都是这五个的固定搭配。
+（这套划分的推导笔记留在作者本地，不随仓库发布。）
+
+## 提示词写在函数里
+
+每个「生」和「判」的函数都是一个独立文件，系统提示词写在这个文件里，是函数本体的一部分：
+
+| 函数 | 文件 | 提示词管什么 | 调用方只能给 |
+|---|---|---|---|
+| `extract` | `src/capabilities/extract.mjs` | 提炼契约：一行一条、保留数字术语、不许补写 | `material` / `focus`（本次口径）/ `maxPoints` |
+| `draft` | `src/capabilities/draft.mjs` | 成稿契约：只输出正文、只用输入事实、按骨架 | `materials` / `skeleton` / `audience` / `maxChars` |
+| `draw` | `src/capabilities/draw.mjs` | 作图契约：合法 SVG、解剖结构、遮挡关系 | `scene` / `width` / `height` / `style` |
+| `animate` | `src/capabilities/animate.mjs` | 动画契约：必须真的在动、运动要有物理含义 | `scene` / `width` / `height` / `seconds` / `loop` |
+| `judge` | `src/capabilities/judge.mjs` | 判定契约：逐条对齐清单、不放宽、只给理由 | `subject` / `rubric` |
+
+没有 `prompts/` 目录，也没有 `base` 参数：函数本身就是一个文件，提示词和代码在一起。
+所以「同一函数在工序里重复调用」是正常的：三个提炼就是三个 `extract` 步骤，
+`focus` 不同（教材要求 / 历史习惯 / 实测数据），代码与契约完全同一份。
+
+## 函数关系图
+
+`FUNCTIONS.svg`（同目录有 `FUNCTIONS.png`）：五个基函数分组、十一个函数一框一个、
+箭头表示「谁消费谁的输出」。生成脚本在 `temp/gen-functions-svg.mjs`，改完函数后重跑它。
+
+## 函数（工人）与内置动作
+
+**函数（要模型，委员挑）**：`extract` / `draft` / `draw` / `animate` / `judge` 五个。
+**内置动作（不调模型，执行器的语法）**：其余九个。动作不占工人名额，但工序里照样要写——没有它们，模型步骤之间无法交接。
+
+一个能力只有在工序里有消费者才算资产。当前完整链条（没有死端）：
+
+```
+read-file --base64--> decode-text --text--> extract --text--> encode-text --base64--> write-file --staging--> promote-file
+```
+
+| id | boundary | effect | 说明 | 谁消费它的输出 |
+|---|---|---|---|---|
+| `read-file` | observe | fs | 任意文件读成 base64 + bytes + sha256 | `decode-text` / `write-file` |
+| `decode-text` | transform | pure | base64 → 文本；非法 UTF-8 抛 `NOT_UTF8` | `extract`（material） |
+| `extract` | transform | net | 把材料压成要点；给了 `schema` 就是结构化抽取，输出 `data`（解析并校验过的 JSON） | `draft` / `encode-text` / `verify-data` |
+| `draft` | transform | net | 把材料排成成稿，提示词写在函数里；超过 `maxChars` 自动重写一次 | `encode-text`（text） |
+| `draw` | transform | net | 画一张 SVG（原样文本，剥壳交给 `strip-fence`），提示词写在函数里 | `strip-fence` / `encode-text` |
+| `animate` | transform | net | 画一张带动画的 SVG（SMIL / `@keyframes`），参数：画布、时长、是否循环 | `strip-fence` / `encode-text` |
+| `encode-text` | transform | pure | 文本 → base64，与 `decode-text` 对称 | `write-file`（base64） |
+| `write-file` | produce | fs | 写入 staging（staging 外的路径一律拒绝，junction 也带不出去） | `promote-file`（staging 路径） |
+| `promote-file` | commit | fs | 把暂存区的文件交付出去：默认落 `output/<runId>/`，给了 `to` 就落车间根下的指定位置 | 程序出口 / 验收 |
+| `fill-template` | transform | pure | 把值填进 `{{名字}}` 模板，缺值直接报错；数组按行拼接，对象按 JSON | `draft`（materials 组装） |
+| `strip-fence` | transform | pure | 剥掉代码块围栏，按标记截出指定段；处理「生」产出的原样文本 | `encode-text` / `verify-data` |
+| `split-lines` | transform | pure | 文本 → 条目数组（去空行、去项目符号） | `extract` 之后的筛选 / `draft` 的 materials |
+| `verify-data` | verify | pure | 拿已读进来的数据做机械校验（字节数 / 字符数 / sha256 / 包含 / 排除 / 等于 / 正则 / JSON 结构），不过就抛 `VERIFY_FAILED`；给 base64 也能验文本项 | 工序出口的验收步（前面接 read-file / decode-text） |
+| `judge` | verify | net | 按验收清单逐条判成品，可带 `reference`（参考材料）判「是否来自原文」；任一条不过抛 `JUDGE_REJECTED` | 工序出口的语义验收步（字数/包含这类机械项交给 verify-data） |
+
+不注册任何「只给 agent 看一眼」的能力：agent 自己有 `ls` / `read` 之类的工具，
+工具箱不为「看目录」这类动作占用一个工人名额。
+
+也不注册「万能」能力（`run-command` 这种 shell 口子）：一个能执行任意命令的工人
+会让其余工人全变成摆设，工序也就没有合同可验了。要施工就按动作命名，
+一个动作一个能力（例如「替换文本」「应用补丁」「跑这组测试」），各自带输入输出合同。
+
+## 程序的引用规则
+
+- `$input.a.b`：程序输入。打不中就当这个可选参数没给（继续跑）。
+- `$steps.<id>.output.a.b`：**只能**读前一步的 output。步骤名拼错、字段名写错、
+  拿 `$steps.x.status` 这类运行元数据，都会在调用能力之前直接失败（`REF_UNRESOLVED`，
+  错误里列出该步输出的可用字段）。不这么做的话，一个写错的字段会被静默丢掉，
+  然后由一个不相干的能力报一个不相干的错，或者把字面量当数据写进成品。
+- 步骤按数组顺序执行；任一步失败，后面的步骤记 `skipped`。
+- **提交时就校验引用**：步骤 id 不存在、字段不在该能力的 outputSchema 里，`startRun` 直接拒绝
+  （`PROGRAM_REF_UNRESOLVED`，带步骤位置），不分配 runId、不跑任何一步；
+  嵌套路径（`output.base64.nope`）静态查不出，仍在运行时由 `REF_UNRESOLVED` 兜住。
+
+## 续跑（resume）
+
+一条 20 步的工序跑到第 15 步因为一个参数写错失败，重跑整条要再烧 15 次模型调用。
+续跑把已经成功的步骤原样继承，从第一个没成功的步骤接着跑：
+
+```sh
+node src/main.mjs resume run-20261210-009
+node src/main.mjs resume run-20261210-009 --patch '{"check":{"expect":{"minChars":10}}}'
+```
+
+- 生成**新的 runId**，旧 run 不动（审计链不断）；新 run 的 `summary.resumedFrom` 指向旧 run。
+- 继承的步骤在 summary 里带 `inherited: true`，没有 `attempts`（证明没重新执行）。
+- `patch` 按步骤 id 浅合并输入，只影响这一次续跑，不会改旧 run 的 `program.json`。
+- 继承只搬 `succeeded` 的步骤；断点之前的步骤必须在两边按位置对得上（`RESUME_MISMATCH`）。
+- 大输出（>2KB 落盘的）会从旧 run 目录还原，不依赖内存。
+
+MCP 里对应 `resume {runId, patch?, waitMs?}`，返回新 run 的回执。
+
+## 状态与事件
+
+run 状态：`pending → running → succeeded | failed | cancelled`。
+进程意外消失的 run 由 `recoverRuns()` 补成 `abandoned`（有 `logs/cancel.json` 时补成 `cancelled`）。
+
+### 失败回执（`summary.failure`）
+
+失败的 run 除了逐步骤状态，还多一段 `failure`，用来直接决定下一步，不用翻日志：
+
+| 字段 | 是什么 |
+|---|---|
+| `step` / `capability` / `status` | 哪一步、哪个能力失败（`cancelled` 也走这一段） |
+| `code` / `message` | 错误码与原错误串，一字不改 |
+| `attempts` | 实际跑了几次（可重试的能力会补一次） |
+| `input` | 该步 **解析后** 的输入摘要：超过 160 字的字符串只报字数，数组只留前三项，嵌套只两层 |
+| `hint` | 按错误码给一句能动手的话（表在 `src/core/hints.mjs`，与 MCP 的 `errorHint` 同一份） |
+| `resume` | 一条能直接粘的续跑命令，`--patch` 已填好这步的输入 |
+
+```json
+"failure": {
+  "step": "check", "capability": "verify-data", "code": "VERIFY_FAILED",
+  "message": "VERIFY_FAILED:minChars",
+  "input": { "expect": { "minChars": 999999 } },
+  "hint": "校验没过；先分辨是被验的数据不对，还是期望值写错——两样都报这一条",
+  "resume": "node src/main.mjs resume run-20261213-001 --patch '{\"check\":{\"expect\":{\"minChars\":999999}}}'"
+}
+```
+
+边界：`input` 是摘要不是备份，拿它续跑前先确认长文本字段还对不对；
+`hint` 只是提示，不会替你判断到底该改数据还是改期望。
+
+`logs/events.jsonl` 每行一个事件，带 `seq / at / stepId / capability / status`，
+尝试与耗时可查：`attempt`、`durationMs`；失败带 `error` 与 `errorCode`（如 `SCHEMA_INVALID`）。
+`summary.usage` 汇总所有自报 usage 的步骤（`extract` / `draft` / `draw` / `judge`）；不叫 cost——别的步不报 token，
+不代表它们不花时间与算力。
+单步输出超过 2 KB 时挪到 `logs/steps/<序号>-<id>.output.json`，`summary.json` 只留
+`{ elided: true, bytes, sha256, ref }`，`getResult` 会自动还原。
+
+## 车间与隔离
+
+一个车间＝一个进程，没有共享模式：
+
+```sh
+node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
+```
+
+`--workshop` 把数据根指到 `<车间>/.my-workshop`、程序根加上 `<车间>/programs`，
+并把车间路径记进 `run.json` 与 `summary.json`。两个车间就是两个进程、两个数据根，
+内存与目录都不共享；进程内每次 run 另有自己的 `staging/`、`logs/`、`output/`。
+
+程序根是「全局工装库 + 车间本地」两级：同 id 时车间本地覆盖全局，改工装不影响别的车间。
+
+## MCP
+
+`src/mcp.mjs` 是 stdio MCP 服务，暴露程序级动词，不把单个工人挂成工具：
+
+| 工具 | 作用 |
+|---|---|
+| `list` | 列出车间、程序、能力（含 schema） |
+| `run_program` | 按程序 id 启动；默认等最多 30 秒（`waitMs`，上限 360000），跑完就回执 |
+| `run_inline` | 运行时提交 `{id?, steps}`；同样默认等 30 秒 |
+| `resume` | 续跑一次失败的运行：已成功的步骤原样继承，从断点接着跑；`patch` 可改失败步的输入 |
+| `status` | 车间总览：最近 N 次运行的状态与步骤（本进程里正在跑的 run 也会列出来） |
+| `inspect` | 查看运行状态与步骤摘要（默认只给状态、耗时、错误、输出大小；`verbose:true` 才给全文） |
+| `result` | 取最后一步结果 |
+| `cancel` | 跨进程取消 |
+| `recover` | 补遗留运行摘要 |
+
+启动：`node src/mcp.mjs`（stdio）。my-agent 的 MCP 目录里已经把它注册成 `my-workshop`，工具名是 `mcp__my-workshop__<tool>`。
+
+## my-workshop 面板（人也能用）
+
+车间不只能给 agent 用，人也能直接看：`src/panel.mjs` 是一个本地 web 面板，只开在 `127.0.0.1:8791`，
+与命令行、MCP 共用同一套 `service` 动词，不新增执行逻辑。
+
+```sh
+node src/panel.mjs                                  # 用本项目自己的 programs/ 与 data/
+node src/panel.mjs --workshop <车间目录> --port 8791  # 绑一个车间：程序读 <车间>/programs，数据写 <车间>/.my-workshop
+```
+
+面板是前台进程：**关窗即停**。想双击启动，自己做一个指向 `node src/panel.mjs` 的快捷方式即可；已经在跑时再启动一次会因为端口被占直接退出。
+
+### 界面的三样东西
+
+一个车间＝一个目录（数据在它的 `.my-workshop`），一个车间里有若干工序（`programs/<id>/`），
+一条工序跑一次就是一次运行。界面按这个结构分两屏，术语也只有这三个：
+
+| 屏 | 内容 |
+|---|---|
+| 车间控制台 `/` | 数字卡（车间、工序、今日运行、今日失败）＋ 搜索（车间名、路径、工序 id）＋ 车间方框（状态点、路径、工序预览、N 条工序 · M 次运行）＋ 最近运行＋ 运行状态 |
+| 车间页 `/w/<车间>/p/<工序>` | 侧栏是这家车间的工序列表（工装在前、只在运行存档里的标「档」）；中栏是这条工序的运行记录，**一次运行＝一段对话**：输入气泡 → 步骤（可展开看输入输出）→ 成品 → 交付路径 → 时间、步数、耗时、token |
+
+界面形状照 my-agent 的委员页（同一套 `side`、`head`、`crumb`、`turn`、`u-bubble`、`steps`、`result`、`live` 类名与纸面配色），
+但版面按车间的实际结构写，不是把委员页的控件搬过来：
+
+- 侧栏 280（可拖动 208–420，双击复位，宽度记在 localStorage）、头部两条：面包屑 + 刷新，下面常驻两行实时区（在跑第几步／路径与运行数）；
+- **输入区默认是表单**：字段从工序步骤里的 `$input.*` 反推（`src/core/program-inputs.mjs`），
+  上次跑过的真实类型优先，其次按键名猜（`maxChars`、`maxPoints` 这类按数字，`skeleton` 不会被误判成数字）；
+  字段是整值透传时（`{path: "$input.from"}`），说明与必填写明直接取那个能力的合同，必填会标 `*`，
+  缺了必填点发送不会起跑，先提示还差哪几个；
+  字段超过 4 个先露 3 个，给一个「展开全部 N 个字段」；按钮「沿用上次输入」「清空」在下面那排；
+  数组字段（如验收清单）用「一行一条」的文本框，整段 JSON 数组也收；
+  有嵌套字段（`$input.limit.total`）或对象字段时点「写 JSON」切整段编辑；
+- **从「最近运行」点一条**会直接定位到那一次并高亮（比最近 8 次更早的也会留在列表里，直到换工序），
+  每条运行下面的 meta 行有「沿用这次输入」，把那次输入填回输入区改一改就能再来一次；
+- 步骤行会标 `×N 项`（这一步用了 map）、`试了 N 次`（重试过）、耗时与状态；
+- **每条运行下面有「沿用这次输入」**：把那次运行的输入填回输入区（不直接跑），改一两个字段就能再来一次；
+- **刷新分两种**：页面上的自动刷新只拉状态；点「刷新」是硬刷新，会重扫目录、重装工序表，并把进程已经没了的运行补成「进程没了」；
+- **成品区挑最值得看的那份输出**：正文类能力（draft、extract、judge、fill-template 等）的 `text` 直出，
+  `<svg>` 给一张预览图（draw、animate 的产物），结构化输出用等宽块，超过 2KB 落盘的给「读取完整输出」按钮；
+  读写文件那几步不进成品区，单独一行「交付文件、暂存文件（还没交付）」＋ 复制路径；
+- **失败回执**带码、原串、人话提示、`按回执续跑`与`复制续跑命令`；运行中那个圆键变成方块，点它就是 `cancel`；
+- 手机（≤768px）侧栏收成抽屉（☰ 拉出、遮罩点掉、选完工序自动收起），Ctrl+K 聚焦搜索、Esc 关抽屉、Ctrl+Enter 运行。
+
+### 接口
+
+面板只多这几个只读接口，执行仍然全走 `service`：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /api/console` | 车间清单 + 最近运行 + 今日读数 |
+| `GET /api/w/<车间>/overview` | 车间详情：工序清单（含来源与最近一次）、最近 60 次运行（含每次的输入） |
+| `GET /api/w/<车间>/program/<工序>` | 一条工序的步骤、要人给哪些输入、上次输入 |
+| `GET /api/w/<车间>/run/<runId>?verbose=1` | 一次运行的完整步骤输出（成品区要用全文，不能拿被截到 200 字的摘要顶） |
+| `POST /api/w/<车间>/{run,resume,cancel}` | 起跑、续跑、停止 |
+
+`listRuns` 现在也报本进程里**正在跑**的 run（以前没有 `summary.json` 就跳过，刚点完运行列表里反而看不到它）。
+
+### 不写清单的车间
+
+面板默认只扫仓库自身与桌面，见到 `.my-workshop` 目录（或本工具自己的 `data/runs`）就算一个车间；
+要扫别的根目录就设 `MY_WORKSHOP_SCAN_ROOTS`（分号或逗号分隔，往下最多三层）。
+**一个车间就是一个目录，运行数据在那个 `.my-workshop` 里**，程序在 `<车间>/programs`（没有自己的程序时，全局 `programs/` 也能用）。
+侧栏只列「本车间的工序」＝本车间 `programs/` 里自己的，加上只在这家车间跑过的工序 id（按存档重跑）；别的车间的不混进来。
+每处理一个车间都会按「全局库 + 该车间」重新装一次工序表（`service.reloadPrograms()`），不会把 A 车间的同名工序当成 B 的。
+
+```
+node src/panel.mjs                        # 自动发现所有车间
+node src/panel.mjs --workshop <车间目录>   # 只看这一个
+```
+
+**能做什么**：看所有车间、看每条工序的运行记录、按表单或 JSON 跑一条工序、停止正在跑的、按失败回执续跑、按存档重跑内联工序。
+还不能做：工序编辑、把成品交付到车间根（要 `promote-file` 的 `to`，目前只能命令行或 MCP）、多份成品并排比；
+面板只开在 `127.0.0.1`，没有鉴权（同机任何人都能通过它起 run）。
+
+> 改了 `src/panel.mjs`（服务端）要关窗重开一次才生效；只改 `public/` 下的静态文件刷新页面就行。
+> 服务端还是旧版时前端会退到「整段 JSON」并在输入区写明原因，不会整页报错。
+
+## 暴露给 agent
+
+对外只暴露**程序级**动词，不把单个工人直接挂出去：
+
+- `list`：现有程序与能力清单
+- `run`：执行一条工序（返回 runId，可轮询）
+- `inspect`、`getResult`：看状态与结果
+- `cancel`：跨进程取消
+- `recover`：补遗留 run
+
+工人是工序内部的资产，不是给 agent 手点的工具。MCP 接入时按同一张动词表映射，
+不额外暴露 `write-file`、`promote-file` 这类有副作用的工人。
+
+## CLI
+
+```sh
+node src/main.mjs list
+node src/main.mjs run <programId> '<inputJson>' [--timeout ms] [--step-timeout ms]
+node src/main.mjs run --program <file|-> '<inputJson>'   # 运行时提交一整份程序（- 读 stdin）
+node src/main.mjs resume <runId> [--patch '<json>']   # 从失败那一步接着跑（继承已成功的步骤）
+node src/main.mjs inspect <runId>
+node src/main.mjs cancel <runId>      # 跨进程：写 cancel.json，再按 run.json 的 pid 结束进程
+node src/main.mjs recover             # 补遗留 run 的摘要
+node src/main.mjs config              # 看模型配置（密钥只报有没有、多长）
+```
+
+退出码：`run` 成功 0，失败 1。
+
+`run --program` 就是主任自由组合工人的入口：交一份 `{ "id": "...", "steps": [...] }`，
+服务校验后直接执行，并把这份程序存进 `data/runs/<runId>/program.json`。
+
+**工序不是资产。** 工序是委员针对这一次任务临时搭出来的搭配，任务完成它就过期了；
+真正沉淀下来的是**函数**（`src/capabilities/` 里一个文件一个函数，提示词也在里面），函数才复用、才跨车间、才值得维护。
+`programs/` 目录里放的是示例与少数值得反复用的搭配，不是「工序库」，也不是积累对象。
+每份工序都留在 `data/runs/<runId>/program.json` 里，够事后追溯。
+
+## 模型配置
+
+每个人用自己的一份配置，仓库里只带模板 `config.example.json`，真实的 `config.json` 已在 `.gitignore` 里，不会被提交。
+
+配置在**起跑那一刻定格**，写进 run 的上下文：一次跑几分钟的工序不会因为中途改了 `config.json`、
+或者面板切到别的车间，就把后半段换到另一个模型端点上去。下面是定格的读取顺序（后者覆盖前者）：
+
+1. `<仓库>/config.json`（项目级，开发者自己填）
+2. `<车间>/.my-workshop/config.json`（车间级，可选）
+3. 环境变量 `MY_WORKSHOP_LLM_URL` / `BASE_URL` / `KEY` / `MODEL`
+
+设了 `MY_WORKSHOP_CONFIG` 时**只认它一个文件**（测试、CI、多环境固定配置用）。
+文件形状：
+
+```json
+{ "llm": { "baseUrl": "https://relay.example.com/v1", "model": "model-name", "key": "sk-..." } }
+```
+
+`url` 是完整端点，`baseUrl` 只给前缀（自动补 `/chat/completions`），`url` 优先。
+仓库不预设任何提供方、地址或模型：换谁的部署就填谁自己的。
+
+模型函数的输出包含 `text / json（给了 schema 时）/ model / usage /
+promptSha256 / outputSha256 / attempts`。schema 校验失败会把错误回给模型修一次，
+再失败抛 `LLM_OUTPUT_INVALID`（不可重试）。能力本身只发一次 HTTP，重试统一交给 runner。
+
+## 超时与取消
+
+- 每次尝试都有超时：能力接 `ctx.signal`，接不住的由 `Promise.race` 兜底。
+- 整次运行可设 `--timeout` 或 `MY_WORKSHOP_RUN_TIMEOUT_MS`，超时标 `failed`、`crash: RUN_TIMEOUT:...`。
+- 取消可分进程：`cancelRun` 写 `logs/cancel.json` 再按 pid 结束进程；
+  跑着的进程每一步开始前也会看这个标记，能合作就合作停。
+
+## 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `MY_WORKSHOP_DATA_DIR` | 数据根目录（缺省 `./data`） |
+| `MY_WORKSHOP_PROGRAMS_DIR` | 程序目录（缺省 `./programs`），车间可自带工序 |
+| `MY_WORKSHOP_STEP_TIMEOUT_MS` | 单步默认超时 |
+| `MY_WORKSHOP_RUN_TIMEOUT_MS` | 整次运行超时 |
+| `MY_WORKSHOP_CONFIG` | 指定唯一一份模型配置文件（不再叠加项目级/车间级） |
+| `MY_WORKSHOP_LLM_*` | 见上 |
+
+## 测试
+
+```sh
+node --test
+```
+
+## 还没做
+
+- 依赖拓扑执行（现在是顺序 + `map` 并行；任意 DAG 还没做）。
+- `call` 子程序（子程序只 produce，commit 只在顶层）。
+- 每条验收标准都有 verify 步认领（语义判，暂时只能靠委员自查）。
+
+## 已做（2026-12-12）
+
+- 编译期检查：引用只能指向更早步骤、字段必须存在、输入类型与上游输出类型要兼容（`PROGRAM_REF_UNRESOLVED` / `PROGRAM_TYPE_MISMATCH`）。
+- 步骤级 `map`：`map: "$input.items"`，元素用 `$item`、下标用 `$index`，输出收集成数组，最多 4 路并发。
+- 化的常用动作：`merge-text`、`slice-text`、`replace-text`。
+- 判的数值判：`verify-number`（阈值、区间、期望值与误差）。
+- `read-file` 的车间根约束：默认只读车间本身；要放宽设 `MY_WORKSHOP_READ_ROOTS`（分号或逗号分隔）。
+- 实例：工序步骤写 `use: "实例名"` 复用一组常用参数（input 里的同名参数覆盖实例），示例见 `instances.example.json`；
+  展开在核心（`src/core/instances.mjs`），文件工序、内联程序、按存档续跑都走同一套，实例文件读 `<车间>/.my-workshop/instances.json` 或 `data/instances.json`。
+- 错误码附一句人话：回执的步骤里多了 `errorHint` 字段。
+
+## 已做（2026-12-13）
+
+- **模型配置在起跑时定格**：`loadConfig()` 的结果随 run 进 `ctx.config`，能力只用它；面板一个进程看多个车间时，环境变量被下一个请求改掉也不会把后半段换到别的端点上去。读根（`MY_WORKSHOP_READ_ROOTS`）与单步超时同样定格。
+- **实例展开进核心**：以前只有 MCP 的 `run_inline` 展开 `use`，放进 `programs/` 的工序写 `use` 会被当「缺 capability」拒掉；现在文件工序、内联程序、按存档续跑都走 `src/core/instances.mjs`。
+- **错误提示表补齐并支持前缀**：`hintFor()` 先查完整码再查前缀（`LLM_HTTP_401` 这类），补了模型、边界、实例、续跑、promote、数值判等常见码；MCP 与 `summary.failure` 仍然是同一份。
+- **面板**：字段说明与必填取自能力合同（整值透传时才认），缺必填不发车；数组字段用「一行一条」；从「最近运行」点一条会定位并高亮那一次；每条运行可「沿用这次输入」；硬刷新会重扫目录、重装工序表并补遗留运行；工序表重装与摘要、输入的读盘都按 mtime 缓存，自动刷新不再每 300 毫秒重读一遍磁盘。
+- `listRuns` 把本进程里正在跑的 run 也报出来（`live: true`），面板与 MCP 的 `status` 都能看到「现在在跑什么」。
+

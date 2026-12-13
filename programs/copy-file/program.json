@@ -1,0 +1,4 @@
+{ "steps": [
+  { "id": "read", "capability": "read-file", "input": { "path": "$input.from" } },
+  { "id": "write", "capability": "write-file", "input": { "path": "$input.to", "base64": "$steps.read.output.base64" } }
+] }

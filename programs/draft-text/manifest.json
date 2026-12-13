@@ -1,0 +1,5 @@
+{
+  "id": "draft-text",
+  "title": "让模型写一段文本并交付（llm-step → encode-text → write-file → promote-file）",
+  "version": "0.1.0"
+}

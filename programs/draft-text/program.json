@@ -1,0 +1,29 @@
+{
+  "steps": [
+    {
+      "id": "draft",
+      "capability": "draft",
+      "input": {
+        "materials": "$input.materials",
+        "skeleton": "$input.skeleton",
+        "audience": "$input.audience",
+        "maxChars": "$input.maxChars"
+      }
+    },
+    {
+      "id": "encode",
+      "capability": "encode-text",
+      "input": { "text": "$steps.draft.output.text" }
+    },
+    {
+      "id": "write",
+      "capability": "write-file",
+      "input": { "path": "$input.to", "base64": "$steps.encode.output.base64" }
+    },
+    {
+      "id": "deliver",
+      "capability": "promote-file",
+      "input": { "path": "$input.to", "name": "$input.to" }
+    }
+  ]
+}

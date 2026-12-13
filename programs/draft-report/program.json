@@ -1,0 +1,120 @@
+{
+  "steps": [
+    {
+      "id": "frame-textbook",
+      "capability": "fill-template",
+      "input": {
+        "template": "参数（本次定位）：教材要求。只提炼教材明确写出的条款与口径，不掺别人的习惯做法。条数上限 {{max}} 条。\n\n材料（教材条文）：\n{{material}}",
+        "vars": {
+          "material": "$input.textbook",
+          "max": "$input.maxPoints"
+        }
+      }
+    },
+    {
+      "id": "extract-textbook",
+      "capability": "extract",
+      "input": {
+        "material": "$input.textbook",
+        "focus": "教材要求：只提炼教材明确写出的条款与口径，不掺别人的习惯做法。",
+        "maxPoints": "$input.maxPoints"
+      }
+    },
+    {
+      "id": "frame-habit",
+      "capability": "fill-template",
+      "input": {
+        "template": "参数（本次定位）：历史习惯。只提炼以往报告/记录里稳定出现的写法与做法，教材怎么写不在这里重复。条数上限 {{max}} 条。\n\n材料（历史记录）：\n{{material}}",
+        "vars": {
+          "material": "$input.habit",
+          "max": "$input.maxPoints"
+        }
+      }
+    },
+    {
+      "id": "extract-habit",
+      "capability": "extract",
+      "input": {
+        "material": "$input.habit",
+        "focus": "历史习惯：只提炼以往记录里稳定出现的写法与做法，教材写过的不重复。",
+        "maxPoints": "$input.maxPoints"
+      }
+    },
+    {
+      "id": "frame-data",
+      "capability": "fill-template",
+      "input": {
+        "template": "参数（本次定位）：实测数据。只提炼数据本身能支撑的读数、关系与异常，不做解释。条数上限 {{max}} 条。\n\n材料（实测记录）：\n{{material}}",
+        "vars": {
+          "material": "$input.data",
+          "max": "$input.maxPoints"
+        }
+      }
+    },
+    {
+      "id": "extract-data",
+      "capability": "extract",
+      "input": {
+        "material": "$input.data",
+        "focus": "实测数据：只提炼数据能支撑的读数与关系，不做解释。",
+        "maxPoints": "$input.maxPoints"
+      }
+    },
+    {
+      "id": "frame-draft",
+      "capability": "fill-template",
+      "input": {
+        "template": "参数（本次定位）：{{audience}}。骨架：{{skeleton}}。篇幅上限 {{maxChars}} 字。\n\n材料一（教材要求）：\n{{t}}\n\n材料二（历史习惯）：\n{{h}}\n\n材料三（实测数据）：\n{{d}}",
+        "vars": {
+          "audience": "$input.audience",
+          "skeleton": "$input.skeleton",
+          "maxChars": "$input.maxChars",
+          "t": "$steps.extract-textbook.output.text",
+          "h": "$steps.extract-habit.output.text",
+          "d": "$steps.extract-data.output.text"
+        }
+      }
+    },
+    {
+      "id": "draft",
+      "capability": "draft",
+      "input": {
+        "materials": "$steps.frame-draft.output.text",
+        "skeleton": "$input.skeleton",
+        "audience": "$input.audience",
+        "maxChars": "$input.maxChars"
+      }
+    },
+    {
+      "id": "accept",
+      "capability": "judge",
+      "input": {
+        "subject": "$steps.draft.output.text",
+        "rubric": "$input.rubric"
+      }
+    },
+    {
+      "id": "encode",
+      "capability": "encode-text",
+      "input": {
+        "text": "$steps.draft.output.text"
+      }
+    },
+    {
+      "id": "write",
+      "capability": "write-file",
+      "input": {
+        "path": "$input.to",
+        "base64": "$steps.encode.output.base64"
+      }
+    },
+    {
+      "id": "deliver",
+      "capability": "promote-file",
+      "input": {
+        "path": "$input.to",
+        "name": "$input.to"
+      }
+    }
+  ]
+}

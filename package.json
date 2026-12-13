@@ -1,0 +1,12 @@
+{
+  "name": "my-workshop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {},
+  "scripts": {
+    "test": "node --test",
+    "mcp": "node src/mcp.mjs",
+    "panel": "node src/panel.mjs"
+  }
+}

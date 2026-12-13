@@ -1,0 +1,26 @@
+{
+  "_说明": "实例 = 一组常用的工人参数。复制成 .my-workshop/instances.json 或 data/instances.json 后用；工序步骤写 use:\"名称\"，input 里的同名参数会覆盖实例。",
+  "提炼-教材条款": {
+    "capability": "extract",
+    "input": {
+      "focus": "只提炼教材明确写出的条款，一行一条，保留数字与术语",
+      "maxPoints": 12
+    }
+  },
+  "成稿-实验报告": {
+    "capability": "draft",
+    "input": {
+      "skeleton": "首句结论；分原理、步骤、数据、讨论四节；每节小标题",
+      "audience": "批改老师",
+      "maxChars": 2000
+    }
+  },
+  "验收-实验数据": {
+    "capability": "verify-number",
+    "input": {
+      "min": 0,
+      "max": 100,
+      "unit": "μA"
+    }
+  }
+}

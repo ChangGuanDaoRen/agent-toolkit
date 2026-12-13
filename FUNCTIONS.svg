@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 900" width="1260" height="900">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#9aa3ad"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1260" height="900" fill="#ffffff"/>
+  <text x="20" y="34" font-family="'Microsoft YaHei', sans-serif" font-size="20" fill="#0f1115">my-workshop 函数关系图 · 箭头 = 谁消费谁的输出</text>
+
+  <text x="1240" y="112" text-anchor="end" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#4a7dcc">取 · observe</text>
+  <text x="1240" y="262" text-anchor="end" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#3f8f5f">化 · transform</text>
+  <text x="1240" y="422" text-anchor="end" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#c47f2c">生 · generate</text>
+  <text x="1240" y="582" text-anchor="end" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#6a4fbf">交 · commit</text>
+  <text x="1240" y="742" text-anchor="end" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#b54848">判 · verify</text>
+
+  <g>
+    <rect x="40" y="70" width="220" height="74" rx="12" fill="#e8f1ff" stroke="#4a7dcc" stroke-width="1.5"/>
+    <text x="150" y="100" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">read-file</text>
+    <text x="150" y="124" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">世界 → 数据</text>
+  </g>
+  <g>
+    <rect x="40" y="220" width="220" height="74" rx="12" fill="#eaf6ee" stroke="#3f8f5f" stroke-width="1.5"/>
+    <text x="150" y="250" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">decode-text</text>
+    <text x="150" y="274" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">base64 → 文本</text>
+  </g>
+  <g>
+    <rect x="290" y="220" width="220" height="74" rx="12" fill="#eaf6ee" stroke="#3f8f5f" stroke-width="1.5"/>
+    <text x="400" y="250" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">fill-template</text>
+    <text x="400" y="274" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">模板 + 值 → 文本</text>
+  </g>
+  <g>
+    <rect x="540" y="220" width="220" height="74" rx="12" fill="#eaf6ee" stroke="#3f8f5f" stroke-width="1.5"/>
+    <text x="650" y="250" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">strip-fence</text>
+    <text x="650" y="274" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">剥代码块 / 截段</text>
+  </g>
+  <g>
+    <rect x="790" y="220" width="220" height="74" rx="12" fill="#eaf6ee" stroke="#3f8f5f" stroke-width="1.5"/>
+    <text x="900" y="250" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">split-lines</text>
+    <text x="900" y="274" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">文本 → 条目</text>
+  </g>
+  <g>
+    <rect x="1040" y="220" width="220" height="74" rx="12" fill="#eaf6ee" stroke="#3f8f5f" stroke-width="1.5"/>
+    <text x="1150" y="250" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">encode-text</text>
+    <text x="1150" y="274" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">文本 → base64</text>
+  </g>
+  <g>
+    <rect x="40" y="380" width="220" height="74" rx="12" fill="#fff3e6" stroke="#c47f2c" stroke-width="1.5"/>
+    <text x="150" y="410" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">extract</text>
+    <text x="150" y="434" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">材料 → 要点</text>
+  </g>
+  <g>
+    <rect x="290" y="380" width="220" height="74" rx="12" fill="#fff3e6" stroke="#c47f2c" stroke-width="1.5"/>
+    <text x="400" y="410" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">draft</text>
+    <text x="400" y="434" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">材料 → 成稿</text>
+  </g>
+  <g>
+    <rect x="540" y="380" width="220" height="74" rx="12" fill="#fff3e6" stroke="#c47f2c" stroke-width="1.5"/>
+    <text x="650" y="410" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">draw</text>
+    <text x="650" y="434" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">描述 → 静态 SVG</text>
+  </g>
+  <g>
+    <rect x="790" y="380" width="220" height="74" rx="12" fill="#fff3e6" stroke="#c47f2c" stroke-width="1.5"/>
+    <text x="900" y="410" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">animate</text>
+    <text x="900" y="434" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">描述 → 动画 SVG</text>
+  </g>
+  <g>
+    <rect x="40" y="540" width="220" height="74" rx="12" fill="#f0ecff" stroke="#6a4fbf" stroke-width="1.5"/>
+    <text x="150" y="570" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">write-file</text>
+    <text x="150" y="594" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">数据 → 暂存区</text>
+  </g>
+  <g>
+    <rect x="290" y="540" width="220" height="74" rx="12" fill="#f0ecff" stroke="#6a4fbf" stroke-width="1.5"/>
+    <text x="400" y="570" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">promote-file</text>
+    <text x="400" y="594" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">暂存区 → 车间</text>
+  </g>
+  <g>
+    <rect x="40" y="700" width="220" height="74" rx="12" fill="#fdecec" stroke="#b54848" stroke-width="1.5"/>
+    <text x="150" y="730" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">verify-data</text>
+    <text x="150" y="754" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">数据 + 期望 → 裁决</text>
+  </g>
+  <g>
+    <rect x="290" y="700" width="220" height="74" rx="12" fill="#fdecec" stroke="#b54848" stroke-width="1.5"/>
+    <text x="400" y="730" text-anchor="middle" font-family="Consolas, 'Microsoft YaHei', monospace" font-size="19" fill="#1b1f24">judge</text>
+    <text x="400" y="754" text-anchor="middle" font-family="'Microsoft YaHei', sans-serif" font-size="13" fill="#5b6168">成品 + 清单 → 裁决</text>
+  </g>
+
+  <g>
+    <path d="M 150 107 L 150 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="150" y="176" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">base64</text>
+  </g>
+  <g>
+    <path d="M 40 107 L 26 107 L 26 577 L 40 577" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="34" y="336" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">base64（复制）</text>
+  </g>
+  <g>
+    <path d="M 40 107 L 26 107 L 26 737 L 40 737" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="34" y="416" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">bytes / sha256</text>
+  </g>
+  <g>
+    <path d="M 40 257 L 26 257 L 26 737 L 40 737" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="34" y="491" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 150 257 L 150 417" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="150" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 400 257 L 150 417" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="275" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 400 257 L 400 417" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="400" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 150 417 L 400 417" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="275" y="411" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 150 417 L 900 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="525" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 900 257 L 400 417" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="650" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">lines</text>
+  </g>
+  <g>
+    <path d="M 400 417 L 1150 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="775" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 650 417 L 650 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="650" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 900 417 L 650 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="775" y="331" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 650 257 L 1150 257" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="900" y="251" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">text</text>
+  </g>
+  <g>
+    <path d="M 1040 257 L 26 257 L 26 577 L 40 577" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="34" y="411" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">base64</text>
+  </g>
+  <g>
+    <path d="M 150 577 L 400 577" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="275" y="571" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">staging 路径</text>
+  </g>
+  <g>
+    <path d="M 290 417 L 26 417 L 26 737 L 290 737" stroke="#9aa3ad" stroke-width="1.4" marker-end="url(#arrow)" fill="none"/>
+    <text x="34" y="571" font-family="Consolas, monospace" font-size="11.5" fill="#6b7280">正文</text>
+  </g>
+  <text x="20" y="882" font-family="'Microsoft YaHei', sans-serif" font-size="12" fill="#6b7280">取 → 化 → 生 → 交 是数据流；判不产出数据，只产出裁决，所以箭头指向它而不是从它出发。</text>
+</svg>
