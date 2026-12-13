@@ -1,7 +1,12 @@
 // 函数「成稿」：把若干已提炼的材料排成一篇能直接交付的稿子。
 // 系统提示词是这个函数的一部分；调用方给的是骨架、受众、篇幅。
 // boundary=transform、effect=net、可重试。
+import crypto from 'node:crypto';
 import { complete } from '../core/llm-client.mjs';
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
 
 const SYSTEM = `你是成稿器。输入里给你若干已经提炼好的材料片段和一份写作要求，你的任务是把它们排成一篇能直接交付的成稿。
 
@@ -63,6 +68,15 @@ export async function run(input, ctx) {
     });
     text = retry.text.trim();
     usage = addUsage(usage, retry.usage);
+    // 最终交出去的是重写那稿：模型与哈希不能再挂第一稿的
+    return {
+      text,
+      chars: Array.from(text).length,
+      model: retry.model,
+      usage,
+      promptSha256: retry.promptSha256,
+      outputSha256: sha256(text),
+    };
   }
 
   return {
@@ -71,7 +85,7 @@ export async function run(input, ctx) {
     model: result.model,
     usage,
     promptSha256: result.promptSha256,
-    outputSha256: result.outputSha256,
+    outputSha256: sha256(text),
   };
 }
 

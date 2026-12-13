@@ -62,7 +62,9 @@ function check(value, schema, at) {
     if (!Array.isArray(schema.required)) boom(at, 'required 必须是数组');
     if (!TYPE_TESTS.object(value)) boom(at, 'required 只能用于 object');
     for (const key of schema.required) {
-      if (!(key in value)) boom(`${at}.${key}`, '必填字段缺失');
+      // 用自有属性判断：`in` 会把 constructor、toString、__proto__ 这些原型链上的名字
+      // 当成「已提供」，攻击者不用真给字段就能绕过必填。
+      if (!Object.hasOwn(value, key)) boom(`${at}.${key}`, '必填字段缺失');
     }
   }
 
@@ -76,7 +78,7 @@ function check(value, schema, at) {
 
     if (schema.additionalProperties === false) {
       for (const key of Object.keys(value)) {
-        if (!(key in properties)) boom(`${at}.${key}`, '多余字段');
+        if (!Object.hasOwn(properties, key)) boom(`${at}.${key}`, '多余字段');
       }
     }
   }

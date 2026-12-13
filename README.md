@@ -195,6 +195,21 @@ node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
 
 程序根是「全局工装库 + 车间本地」两级：同 id 时车间本地覆盖全局，改工装不影响别的车间。
 
+## 执行正确性与恢复（2026-12-13）
+
+- run 身份是「数据根 + runId」：面板一个进程看多个车间，两个车间各自从 001 开始也不会串读、串取消。
+- 步骤成功就立刻把输出落盘：`logs/steps/<序号>-<安全id>.output.json`（临时文件 + rename，原子写）。
+  `summary.json` 同样原子写；进程崩在半路时，已完成步骤的输出还在盘上。
+- 步骤 id 只允许字母、数字、下划线、中划线、点、汉字，1–64 字，不能含 `..` 或路径分隔符——
+  它会进日志文件名，不能让 id 决定物理路径。归档路径写前再按真实路径校验一遍。
+- `recoverRuns` 不碰本进程还在跑的 run；`summary.json` 损坏（半截 JSON）按缺失处理，重新合成。
+- 取消是 run 级合作取消：每步开始前查 `logs/cancel.json`、`cancelRun` 触发该 run 的 `AbortController`。
+  **不再按 pid 杀进程**——那个 pid 可能是同时承载多条 run 的 MCP/面板宿主。返回值区分：
+  `cancelRequested`（请求已发出）/ `cancelled`（确认停下，`status=cancelled`）；拿不准就报 `cancelling`，让调用方去 `inspect`。
+  不响应 `AbortSignal` 的能力无法被强制停下，这是已知边界。
+- `map`：禁止跑 `commit` 能力（重复就是覆盖成品）；每个元素走同一套重试规则；取消不记成 `MAP_FAILED`；
+  每个元素的 `usage` 都累计进 summary；失败保留元素下标与错误码。
+
 ## MCP
 
 `src/mcp.mjs` 是 stdio MCP 服务，暴露程序级动词，不把单个工人挂成工具：
@@ -205,13 +220,19 @@ node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
 | `run_program` | 按程序 id 启动；默认等最多 30 秒（`waitMs`，上限 360000），跑完就回执 |
 | `run_inline` | 运行时提交 `{id?, steps}`；同样默认等 30 秒 |
 | `resume` | 续跑一次失败的运行：已成功的步骤原样继承，从断点接着跑；`patch` 可改失败步的输入 |
+| `validate_program` | 编译期检查：格式、实例、能力、引用与类型、map 限制、副作用与最终输出字段；不执行、不建 run |
 | `status` | 车间总览：最近 N 次运行的状态与步骤（本进程里正在跑的 run 也会列出来） |
 | `inspect` | 查看运行状态与步骤摘要（默认只给状态、耗时、错误、输出大小；`verbose:true` 才给全文） |
-| `result` | 取最后一步结果 |
-| `cancel` | 跨进程取消 |
+| `result` | 取结果：默认最后一步，给 `stepId` 只取那一步 |
+| `cancel` | 请求取消（不杀宿主）：看 `cancelRequested` 与 `cancelled` 的区别，确认停下用 `inspect` |
 | `recover` | 补遗留运行摘要 |
 
 启动：`node src/mcp.mjs`（stdio）。my-agent 的 MCP 目录里已经把它注册成 `my-workshop`，工具名是 `mcp__my-workshop__<tool>`。
+
+- 工具带 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）：查询类与启动/取消分开。
+- 返回同时给文本（兼容老客户端）与 `structuredContent`；错误是 `{ok:false, error:{code, message, retryable, hint}}`，不用从字符串里猜。
+- 同步等待默认 30 秒、上限 60 秒（Pi 的 MCP 请求默认 60 秒超时）；跑不完就拿 `runId` 去 `inspect`。
+- JSON-RPC 通知（没有 id）不回包；`initialize` 只回协商得到的受支持版本。
 
 ## my-workshop 面板（人也能用）
 
@@ -285,6 +306,8 @@ node src/panel.mjs --workshop <车间目录>   # 只看这一个
 ```
 
 **能做什么**：看所有车间、看每条工序的运行记录、按表单或 JSON 跑一条工序、停止正在跑的、按失败回执续跑、按存档重跑内联工序。
+
+面板的写请求校验 `Origin` 与 `Host` 同源、请求体上限 2MB、不是合法 JSON 直接 400；`/api/w/<车间>/raw/<runId>/<路径>` 与静态文件都按真实路径判断包含关系（run 目录里的目录链接带不出去）。面板只监听 `127.0.0.1`，不提供登录体系。
 还不能做：工序编辑、把成品交付到车间根（要 `promote-file` 的 `to`，目前只能命令行或 MCP）、多份成品并排比；
 面板只开在 `127.0.0.1`，没有鉴权（同机任何人都能通过它起 run）。
 

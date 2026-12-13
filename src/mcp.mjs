@@ -41,9 +41,26 @@ function withHints(result) {
   return result;
 }
 
+// 单步的完整形状：以前 run_inline 只写 { type: 'array' }，模型只能猜字段名。
+const STEP_SCHEMA = {
+  type: 'object',
+  required: ['id', 'capability'],
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', description: '步骤 id：字母、数字、下划线、中划线、点、汉字，1–64 字（会进日志文件名，不能带路径分隔符）' },
+    capability: { type: 'string', description: '函数或内置动作的 id，以 list 为准' },
+    input: { type: 'object', description: '这一步的输入；引用写 $input.x 或 $steps.<更早步骤 id>.output.<字段>' },
+    map: { type: 'string', description: '可选：对数组引用逐元素执行（commit 能力不允许）' },
+  },
+};
+
+// 单次同步等待上限 60 秒：Pi 的 MCP 请求默认 60 秒超时，等更久没有意义，应该改成拿 runId 再 inspect。
+const MAX_WAIT_MS = 60_000;
+
 const TOOLS = [
   {
     name: 'list',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     description: '车间清单：函数（会调模型的工人）与内置动作（执行器的读写/编码等）。默认只给摘要（要什么、给什么）；要完整 schema 用 list {id} 或 list {detail:"full"}。',
     inputSchema: {
       type: 'object',
@@ -55,37 +72,54 @@ const TOOLS = [
     },
   },
   {
+    name: 'validate_program',
+    description: '编译期检查一条工序：格式、实例展开、能力是否存在、引用与类型、map 是否合法、副作用与最终输出字段。不执行任何能力、不调模型、不建 run。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        programId: { type: 'string', description: '已加载的工序 id' },
+        id: { type: 'string', description: '内联工序的 id（可选）' },
+        steps: { type: 'array', minItems: 1, items: STEP_SCHEMA, description: '内联工序的步骤；给了 programId 就不用给' },
+      },
+    },
+  },
+  {
     name: 'run_program',
-    description: '按程序 id 启动一次运行；默认等最多 30 秒把回执一起带回。',
+    description: '按程序 id 启动一次运行；默认等最多 30 秒把回执一起带回（上限 60 秒）。',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['programId'],
       additionalProperties: false,
       properties: {
         programId: { type: 'string' },
-        input: { type: 'object' },
-        waitMs: { type: 'number', description: '启动后最多等多久（毫秒）再返回，默认 30000，上限 360000；等到了就直接回这份运行的回执，省掉 inspect 轮询' },
+        input: { type: 'object', description: '程序输入；要哪些字段先用 validate_program 看' },
+        waitMs: { type: 'number', description: '启动后最多等多久（毫秒）再返回，默认 30000，上限 60000；等到了就直接回这份运行的回执，省掉 inspect 轮询' },
       },
     },
   },
   {
     name: 'run_inline',
     description: '运行时提交一条内联程序（steps）。默认会等最多 30 秒，跑完就回执；没跑完才需要再 inspect。',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['steps'],
       additionalProperties: false,
       properties: {
         id: { type: 'string' },
-        steps: { type: 'array' },
+        steps: { type: 'array', minItems: 1, items: STEP_SCHEMA },
         input: { type: 'object' },
-        waitMs: { type: 'number', description: '启动后最多等多久（毫秒）再返回，默认 30000，上限 360000；等到了就直接回这份运行的回执，省掉 inspect 轮询' },
+        waitMs: { type: 'number', description: '启动后最多等多久（毫秒）再返回，默认 30000，上限 60000；等到了就直接回这份运行的回执，省掉 inspect 轮询' },
       },
     },
   },
   {
     name: 'resume',
     description: '续跑一次失败的运行：已成功的步骤原样继承（不重新调模型），从第一个没成功的步骤接着跑。patch 可以改那一步的输入。返回新的 runId。',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['runId'],
@@ -93,13 +127,14 @@ const TOOLS = [
       properties: {
         runId: { type: 'string', description: '失败/取消的那次运行' },
         patch: { type: 'object', description: '按步骤 id 改输入，例如 {"draft":{"maxChars":800}}；只影响续跑这次' },
-        waitMs: { type: 'number', description: '启动后最多等多久（毫秒），默认 30000，上限 360000' },
+        waitMs: { type: 'number', description: '启动后最多等多久（毫秒），默认 30000，上限 60000' },
       },
     },
   },
   {
     name: 'status',
     description: '车间总览：最近若干次运行的状态与步骤，用来掌握车间在干什么。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: { limit: { type: 'number', description: '最多返回几条，默认 20' } },
@@ -109,6 +144,7 @@ const TOOLS = [
   {
     name: 'inspect',
     description: '查看一次运行的状态与步骤摘要（默认只给状态、耗时、错误和输出大小，不搬大输出）。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['runId'],
@@ -121,17 +157,22 @@ const TOOLS = [
   },
   {
     name: 'result',
-    description: '取一次运行最后一步的结果。',
+    description: '取一次运行的结果：默认最后一步；给 stepId 就只取那一步（不必把全部大输出搬回来）。',
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['runId'],
       additionalProperties: false,
-      properties: { runId: { type: 'string' } },
+      properties: {
+        runId: { type: 'string' },
+        stepId: { type: 'string', description: '可选：只要这一步的输出' },
+      },
     },
   },
   {
     name: 'cancel',
-    description: '取消一次运行（跨进程可用）。',
+    description: '请求取消一次运行。返回 cancelRequested=true 只表示请求已发出；确认是否真的停下要 inspect 看 status=cancelled。不会杀宿主进程。',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['runId'],
@@ -141,7 +182,8 @@ const TOOLS = [
   },
   {
     name: 'recover',
-    description: '补遗留运行的摘要。',
+    description: '补遗留运行的摘要（进程已经不在、又没留下摘要的 run）。',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
 ];
@@ -159,10 +201,34 @@ function error(id, code, message) {
 }
 
 function textResult(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+  const text = JSON.stringify(value, null, 2);
+  // 文本通道保留（老客户端只认它）；同时给一份结构化结果，能读 structuredContent 的客户端不用再解析字符串。
+  const structured = value && typeof value === 'object' ? value : null;
+  return { content: [{ type: 'text', text }], ...(structured ? { structuredContent: structured } : {}) };
+}
+
+/** 错误也走同一形状：code / message / retryable / hint，模型不用从一串字符串里猜。 */
+function structuredError(cause) {
+  const message = String(cause?.message ?? cause);
+  const code = (message.split(':')[0] ?? '').trim() || 'ERROR';
+  const hint = hintFor(code);
+  return {
+    ok: false,
+    error: {
+      code,
+      message,
+      retryable: cause?.retryable === true,
+      ...(hint ? { hint } : {}),
+    },
+  };
 }
 
 async function callTool(name, args = {}) {
+  if (name === 'validate_program') {
+    if (typeof args.programId === 'string' && args.programId !== '') return service.validateProgram(args.programId);
+    if (!Array.isArray(args.steps)) throw new Error('VALIDATE_NEEDS_PROGRAM:给 programId，或给完整的 steps 数组');
+    return service.validateProgram({ ...(typeof args.id === 'string' && args.id !== '' ? { id: args.id } : {}), steps: args.steps });
+  }
   if (name === 'list') {
     if (typeof args?.id === 'string' && args.id !== '') {
       // 先当程序查（看别人怎么写的），再当函数/动作查；两边都不是才报错
@@ -207,7 +273,7 @@ async function callTool(name, args = {}) {
     // 默认给一个 30 秒的等待窗口：多数工序在这之内跑完，委员就不用反复 inspect。
     // 以前默认 0（立刻返回 runId），实测委员平均每次 run 要轮询 2.4 次 inspect。
     // 上限放到 360 秒：animate / draw 这种单步模型调用实测能到 320 秒。
-    const waitMs = Number.isFinite(args.waitMs) ? Math.min(360_000, Math.max(0, args.waitMs)) : 30_000;
+    const waitMs = Number.isFinite(args.waitMs) ? Math.min(MAX_WAIT_MS, Math.max(0, args.waitMs)) : 30_000;
     if (waitMs === 0) return { runId, status: 'running' };
 
     let timer;
@@ -220,7 +286,7 @@ async function callTool(name, args = {}) {
   if (name === 'resume') {
     const { runId, done } = await service.resumeRun(args.runId, args.patch ? { patch: args.patch } : {});
     done.catch(() => {});
-    const waitMs = Number.isFinite(args.waitMs) ? Math.min(360_000, Math.max(0, args.waitMs)) : 30_000;
+    const waitMs = Number.isFinite(args.waitMs) ? Math.min(MAX_WAIT_MS, Math.max(0, args.waitMs)) : 30_000;
     if (waitMs === 0) return { runId, status: 'running' };
     let timer;
     const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), waitMs); });
@@ -231,7 +297,7 @@ async function callTool(name, args = {}) {
   }
   if (name === 'status') return service.listRuns(args.limit ?? 20);
   if (name === 'inspect') return withHints(await service.inspectRun(args.runId, { verbose: args.verbose === true }));
-  if (name === 'result') return service.getResult(args.runId);
+  if (name === 'result') return service.getResult(args.runId, typeof args.stepId === 'string' && args.stepId !== '' ? { stepId: args.stepId } : {});
   if (name === 'cancel') return service.cancelRun(args.runId);
   if (name === 'recover') return { recovered: await service.recoverRuns() };
   throw new Error(`UNKNOWN_TOOL:${name}`);
@@ -247,12 +313,16 @@ rl.on('line', async (line) => {
     return;
   }
   const { id, method, params } = message;
-  if (method === undefined) return; // notification
+  // JSON-RPC 通知没有 id：按协议不许回包（以前会把 undefined 当 id 送回一条错误响应）
+  if (id === undefined || id === null) return;
+  if (method === undefined) return;
 
   try {
     if (method === 'initialize') {
+      const SUPPORTED = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
+      const asked = params?.protocolVersion;
       result(id, {
-        protocolVersion: params?.protocolVersion ?? '2024-11-05',
+        protocolVersion: SUPPORTED.has(asked) ? asked : '2024-11-05',
         capabilities: { tools: {} },
         serverInfo: { name: 'my-workshop', version: '0.1.0' },
       });
@@ -273,7 +343,12 @@ rl.on('line', async (line) => {
         const value = await callTool(name, args);
         result(id, textResult(value));
       } catch (cause) {
-        result(id, { content: [{ type: 'text', text: String(cause?.message ?? cause) }], isError: true });
+        const payload = structuredError(cause);
+        result(id, {
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          structuredContent: payload,
+          isError: true,
+        });
       }
       return;
     }

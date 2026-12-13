@@ -86,6 +86,10 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
     const at = `${id}:steps[${index}]`;
     if (!step || typeof step !== 'object' || Array.isArray(step)) throw new Error(`PROGRAM_INVALID:${at}`);
     if (typeof step.id !== 'string' || step.id === '') throw new Error(`PROGRAM_INVALID:${at}.id`);
+    // 步骤 id 会进日志文件名，不能带路径分隔符、盘符或 ..
+    if (!/^[A-Za-z0-9._\u4e00-\u9fa5-]{1,64}$/.test(step.id) || step.id === '.' || step.id === '..' || step.id.includes('..')) {
+      throw new Error(`PROGRAM_INVALID:${at}.id：只能用字母、数字、下划线、中划线、点、汉字，1–64 字，且不能含 ..`);
+    }
     if (seen.has(step.id)) throw new Error(`PROGRAM_INVALID:${at}:步骤 id 重复 ${step.id}`);
     seen.add(step.id);
     if (typeof step.capability !== 'string' || step.capability === '') {
@@ -103,6 +107,13 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
     }
     if (step.input !== undefined && (typeof step.input !== 'object' || step.input === null || Array.isArray(step.input))) {
       throw new Error(`PROGRAM_INVALID:${at}.input`);
+    }
+    // map 会对每个元素重复执行同一步骤：commit 重复就是覆盖成品，直接禁止。
+    if (step.map !== undefined) {
+      const executable = getExecutable(step.capability);
+      if (executable.boundary === 'commit') {
+        throw new Error(`PROGRAM_INVALID:${at}.map：${step.capability} 是 commit，不可重复执行，不能用 map`);
+      }
     }
     return { id: step.id, capability: step.capability, input: step.input ?? {}, ...(step.map !== undefined ? { map: step.map } : {}) };
   });

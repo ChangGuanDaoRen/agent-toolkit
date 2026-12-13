@@ -15,6 +15,7 @@ import { loadConfig } from './config.mjs';
 import { loadInstances } from './instances.mjs';
 import { checkContext, isRepeatable } from './policy.mjs';
 import { validate } from './validate.mjs';
+import { isInside } from './paths.mjs';
 import { hintFor } from './hints.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,14 +29,16 @@ const OUTPUT_INLINE_LIMIT = 2048;
 const MAX_ATTEMPTS = 2;
 const RUN_ID_RE = /^run-\d{8}-\d+$/;
 
-// 本进程里出现过的所有 run：runId -> 记录。跑完也留着，供 inspect/getResult 直接读。
+// 本进程里出现过的所有 run：`<dataRoot>::<runId>` -> 记录。
+// 不同车间是不同数据根，各自可能从 001 开始编号；只按 runId 当键会串读、串取消。
 const runs = new Map();
+const runKeyOf = (runId) => `${dataRoot()}::${runId}`;
 // 已经分配出去的最大序号，保证进程内单调递增
-let lastSeq = 0;
+const lastSeqByRoot = new Map();
 // 分配 runId 的串行锁，避免并发起跑时撞号
 let allocChain = Promise.resolve();
 // 遗留 run 的补摘要只做一次
-let recoverPromise = null;
+const recoverPromises = new Map();
 
 function nowIso() {
   return new Date().toISOString();
@@ -203,8 +206,9 @@ async function scanMaxSeq() {
 async function allocateRun() {
   await fs.mkdir(runsRoot(), { recursive: true });
   for (;;) {
-    const seq = Math.max(lastSeq, await scanMaxSeq()) + 1;
-    lastSeq = seq;
+    const root = dataRoot();
+    const seq = Math.max(lastSeqByRoot.get(root) ?? 0, await scanMaxSeq()) + 1;
+    lastSeqByRoot.set(root, seq);
     const runId = `run-${stamp()}-${String(seq).padStart(3, '0')}`;
     const dir = path.join(runsRoot(), runId);
     try {
@@ -363,6 +367,21 @@ function invokeWithTimeout(capability, input, ctxBase, runSignal, timeoutMs) {
 }
 
 // 单次尝试：能力查不到、边界不符、输入输出不合 schema 都算一次失败，交给外层判断要不要重试
+/** 一次尝试 + 按合同决定要不要补一次（map 与普通步骤共用同一套重试规则）。 */
+async function attemptWithRetry(stepDef, stepInput, ctx, runSignal, timeoutMs) {
+  let attempt = 0;
+  let outcome = null;
+  while (attempt < MAX_ATTEMPTS) {
+    attempt += 1;
+    runSignal?.throwIfAborted?.();
+    outcome = await attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs);
+    const repeatable = outcome.capability ? isRepeatable(outcome.capability.boundary) : false;
+    if (!outcome.ok && outcome.error?.retryable === true && repeatable && attempt < MAX_ATTEMPTS) continue;
+    break;
+  }
+  return { ...outcome, attempts: attempt };
+}
+
 async function attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs) {
   let capability = null;
   try {
@@ -379,16 +398,45 @@ async function attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs) {
   }
 }
 
+// 步骤 id 不能决定物理路径：只留安全字符，其它一律换成下划线；序号在前保证唯一。
+function safeSegment(id) {
+  const text = String(id ?? '').replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]/g, '_').replace(/\.{2,}/g, '_').slice(0, 48);
+  return text === '' || text === '.' ? 'step' : text;
+}
+
+function stepOutputRel(index, stepId) {
+  return `logs/steps/${String(index + 1).padStart(3, '0')}-${safeSegment(stepId)}.output.json`;
+}
+
+/** 临时文件 + rename：进程在写一半时崩掉，也不会留下半截 JSON 被当成真数据。 */
+async function writeFileAtomic(file, text) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  await fs.writeFile(tmp, text, 'utf8');
+  await fs.rename(tmp, file);
+}
+
+/** 步骤成功就立刻把输出落盘：进程中途崩掉时，续跑还有这一步的实际输出可用。 */
+async function persistStepOutput(record, index, step) {
+  if (step.output === undefined) return;
+  const rel = stepOutputRel(index, step.id);
+  const abs = path.join(record.dir, rel);
+  const text = JSON.stringify({ output: step.output }, null, 2);
+  await writeFileAtomic(abs, text);
+  step.outputRef = rel;
+  step.outputSha256 = sha256(JSON.stringify(step.output));
+}
+
 async function inlineOrElide(record, index, step) {
   if (step.output === undefined) return undefined;
   const text = JSON.stringify(step.output);
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes <= OUTPUT_INLINE_LIMIT) return step.output;
 
-  const rel = path.join('logs', 'steps', `${String(index + 1).padStart(3, '0')}-${step.id}.output.json`);
+  const rel = step.outputRef ?? stepOutputRel(index, step.id);
   const abs = path.join(record.dir, rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
-  await fs.writeFile(abs, JSON.stringify({ output: step.output }, null, 2), 'utf8');
+  if (!isInside(abs, record.dir)) throw new Error(`OUTPUT_PATH_ESCAPE:${rel}`);
+  if (step.outputRef === undefined) await writeFileAtomic(abs, JSON.stringify({ output: step.output }, null, 2));
   return { elided: true, bytes, sha256: sha256(text), ref: rel.split(path.sep).join('/') };
 }
 
@@ -559,25 +607,51 @@ async function execute(record, program, input, options) {
         }
 
         const results = await mapLimit(items, 4, async (element, itemIndex) => {
+          // 取消后不再启动新的元素任务
+          if (signal?.aborted) return { ok: false, cancelled: true, error: new Error('STEP_ABORTED') };
           const misses = [];
           const stepInput = resolveValue(stepDef.input ?? {}, { ...scope, item: element, index: itemIndex }, misses);
           if (misses.length > 0) {
             return { ok: false, error: new Error(`REF_UNRESOLVED:${misses.map((miss) => `${miss.ref}（${miss.reason}）`).join('；')}`) };
           }
-          return attemptStep(stepDef, stepInput, ctx, signal, stepTimeoutMs);
+          return attemptWithRetry(stepDef, stepInput, ctx, signal, stepTimeoutMs);
         });
 
         stepRecord.mapped = true;
         stepRecord.count = items.length;
-        stepRecord.attempts = 1;
         stepRecord.durationMs = Date.now() - startedMs;
+        stepRecord.attempts = Math.max(1, ...results.map((item) => item?.attempts ?? 1));
+        // 每个元素的用量都要算进来（以前 map 里的模型调用一条都不计）
+        const mapUsage = results.reduce((total, item) => {
+          const reported = item?.ok ? item.output?.usage : null;
+          if (!reported || typeof reported !== 'object') return total;
+          total.prompt_tokens += reported.prompt_tokens ?? 0;
+          total.completion_tokens += reported.completion_tokens ?? 0;
+          total.total_tokens += reported.total_tokens ?? 0;
+          return total;
+        }, { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+        if (mapUsage.total_tokens > 0) stepRecord.usage = mapUsage;
+
+        // 取消：不是失败，也不能记成 MAP_FAILED
+        if (signal?.aborted && !record.timedOut) {
+          stepRecord.status = 'cancelled';
+          await events.emit({ ...base, status: 'cancelled', mapped: true, count: items.length });
+          for (let rest = index + 1; rest < program.steps.length; rest += 1) {
+            record.steps[rest].status = 'cancelled';
+            await events.emit({ stepId: program.steps[rest].id, capability: program.steps[rest].capability, status: 'cancelled' });
+          }
+          break;
+        }
+
         const failures = results.map((item, itemIndex) => ({
           index: itemIndex,
+          code: item?.ok === false ? errorCodeOf(String(item.error?.message ?? item.error ?? '')) : '',
           error: item?.ok === false ? String(item.error?.message ?? item.error ?? '') : '',
         })).filter((item) => item.error !== '');
         if (failures.length > 0) {
           stepRecord.status = 'failed';
           stepRecord.error = `MAP_FAILED:${failures.length}/${items.length} 个元素失败；${failures.slice(0, 3).map((item) => `#${item.index} ${item.error}`).join('；')}`;
+          stepRecord.elementErrors = failures.slice(0, 20);
           record.status = 'failed';
           await events.emit({ ...base, status: 'failed', error: stepRecord.error, errorCode: 'MAP_FAILED', mapped: true, count: items.length });
           for (let rest = index + 1; rest < program.steps.length; rest += 1) {
@@ -589,8 +663,9 @@ async function execute(record, program, input, options) {
         const outputs = results.map((item) => item.output);
         stepRecord.status = 'succeeded';
         stepRecord.output = outputs;
+        await persistStepOutput(record, index, stepRecord);
         scope.steps[stepDef.id] = { id: stepDef.id, status: 'succeeded', output: outputs };
-        await events.emit({ ...base, status: 'succeeded', durationMs: stepRecord.durationMs, mapped: true, count: items.length });
+        await events.emit({ ...base, status: 'succeeded', durationMs: stepRecord.durationMs, mapped: true, count: items.length, ...(stepRecord.outputRef ? { outputRef: stepRecord.outputRef } : {}) });
         continue;
       }
 
@@ -686,12 +761,14 @@ async function execute(record, program, input, options) {
       if (outcome.output && typeof outcome.output.usage === 'object' && outcome.output.usage !== null) {
         stepRecord.usage = outcome.output.usage;
       }
+      await persistStepOutput(record, index, stepRecord);
       scope.steps[stepDef.id] = { id: stepDef.id, status: 'succeeded', output: stepRecord.output };
       await events.emit({
         ...base,
         attempt,
         durationMs: stepRecord.durationMs,
         status: 'succeeded',
+        ...(stepRecord.outputRef ? { outputRef: stepRecord.outputRef } : {}),
       });
     }
 
@@ -722,7 +799,7 @@ async function execute(record, program, input, options) {
   record.endedAt = nowIso();
   const summary = await buildSummary(record);
   record.summary = summary;
-  await fs.writeFile(path.join(record.logsDir, 'summary.json'), JSON.stringify(summary, null, 2), 'utf8');
+  await writeFileAtomic(path.join(record.logsDir, 'summary.json'), JSON.stringify(summary, null, 2));
   return summary;
 }
 
@@ -732,6 +809,53 @@ async function execute(record, program, input, options) {
  * 批量工序动辄 20–30 步，写错一个字段位置就能浪费十几次调用。
  * 只查能静态确定的：步骤 id 与 outputSchema 的顶层字段；$input.* 不查（运行时才知道）。
  */
+/**
+ * 编译期检查（不执行任何能力、不建 run）：格式、能力存在性、map 限制、引用与类型。
+ * CLI / MCP / 面板都用这一份，别维护第二套验证器。
+ */
+export function validateProgram(ref) {
+  const program = resolveProgram(ref);
+  validateReferences(program);
+  const executables = program.steps.map((step) => {
+    const capability = (() => { try { return getExecutable(step.capability); } catch { return null; } })();
+    return { step, capability };
+  });
+  const inputs = new Map();
+  const walk = (value) => {
+    if (typeof value === 'string') {
+      const match = /^\$input\.([^.]+)/.exec(value);
+      if (match) inputs.set(match[1], true);
+      return;
+    }
+    if (Array.isArray(value)) { for (const item of value) walk(item); return; }
+    if (value && typeof value === 'object') { for (const item of Object.values(value)) walk(item); }
+  };
+  for (const step of program.steps) { walk(step.input ?? {}); walk(step.map ?? null); }
+  const effects = { net: 0, fs: 0, pure: 0 };
+  const boundaries = {};
+  const commits = [];
+  for (const { step, capability } of executables) {
+    if (!capability) continue;
+    boundaries[capability.boundary] = (boundaries[capability.boundary] ?? 0) + 1;
+    effects[capability.effect] = (effects[capability.effect] ?? 0) + 1;
+    if (capability.boundary === 'commit') commits.push({ step: step.id, capability: capability.id });
+  }
+  const last = executables[executables.length - 1];
+  const outputFields = Object.keys(last?.capability?.outputSchema?.properties ?? {});
+  return {
+    ok: true,
+    id: program.id,
+    steps: program.steps.map((step) => ({ id: step.id, capability: step.capability })),
+    stepCount: program.steps.length,
+    inputs: [...inputs.keys()],
+    effects,
+    boundaries,
+    commits,
+    outputFields,
+    lastStep: last?.step?.id ?? null,
+  };
+}
+
 function validateReferences(program) {
   const known = new Map();
   const firstType = (schema) => {
@@ -927,7 +1051,7 @@ export async function startRun(programRef, input = {}, options = {}) {
     controller: new AbortController(),
     events: new EventLog(path.join(logsDir, 'events.jsonl')),
   };
-  runs.set(runId, record);
+  runs.set(runKeyOf(runId), record);
 
   let timerId;
   if (runTimeoutMs > 0) {
@@ -938,6 +1062,7 @@ export async function startRun(programRef, input = {}, options = {}) {
   }
 
   const done = execute(record, program, input, options).finally(() => clearTimeout(timerId));
+  record.done = done;
   return { runId, done };
 }
 
@@ -1097,32 +1222,41 @@ export async function recoverRuns() {
   for (const name of names) {
     if (!RUN_ID_RE.test(name)) continue;
     const dir = path.join(runsRoot(), name);
-    if (await existsFile(path.join(dir, 'logs', 'summary.json'))) continue;
+    const summaryFile = path.join(dir, 'logs', 'summary.json');
+    if (await existsFile(summaryFile)) {
+      // 摘要存在但坏了（半截 JSON、断电）时按缺失处理，重新合成一份，别让它一直读不出来
+      try {
+        JSON.parse(await fs.readFile(summaryFile, 'utf8'));
+        continue;
+      } catch {
+        await fs.rm(summaryFile, { force: true }).catch(() => {});
+      }
+    }
+
+    // 本进程里还在跑的 run 一律不碰：它没有 summary，是因为还没跑完
+    if (runs.has(runKeyOf(name))) continue;
 
     const meta = await readJsonFile(path.join(dir, 'run.json'));
-    // 本进程正在跑的 run 不补；别的进程还活着的也不补
+    // 别的进程还活着的也不补
     if (meta?.pid && meta.pid !== process.pid && isAlive(meta.pid)) continue;
-    if (runs.get(name)?.summary) continue;
 
     const cancelled = await existsFile(path.join(dir, 'logs', 'cancel.json'));
     const summary = await synthesizeSummary(name, dir, meta, cancelled ? 'cancelled' : 'abandoned');
-    await fs.mkdir(path.join(dir, 'logs'), { recursive: true });
-    await fs.writeFile(path.join(dir, 'logs', 'summary.json'), JSON.stringify(summary, null, 2), 'utf8');
+    await writeFileAtomic(summaryFile, JSON.stringify(summary, null, 2));
     recovered.push({ runId: name, status: summary.status });
   }
   return recovered;
 }
 
 async function ensureRecovered() {
-  if (!recoverPromise) {
-    recoverPromise = recoverRuns().catch(() => []);
-  }
-  await recoverPromise;
+  const root = dataRoot();
+  if (!recoverPromises.has(root)) recoverPromises.set(root, recoverRuns().catch(() => []));
+  await recoverPromises.get(root);
 }
 
 async function getSummary(runId) {
   assertRunId(runId);
-  const record = runs.get(runId);
+  const record = runs.get(runKeyOf(runId));
   if (record?.summary) return record.summary;
   return summaryFromDisk(runId);
 }
@@ -1158,7 +1292,7 @@ function summarizeOutput(output) {
 export async function inspectRun(runId, options = {}) {
   assertRunId(runId);
   await ensureRecovered();
-  const record = runs.get(runId);
+  const record = runs.get(runKeyOf(runId));
   if (record && !record.summary) {
     const summary = await buildSummary(record);
     return { state: record.status, live: true, summary: options.verbose === true ? summary : trimSummary(summary) };
@@ -1175,11 +1309,14 @@ function trimSummary(summary) {
 }
 
 /** 取最后一步的结果：成功给 output（大输出已还原），失败给 error。 */
-export async function getResult(runId) {
+export async function getResult(runId, options = {}) {
   assertRunId(runId);
   await ensureRecovered();
   const summary = await getSummary(runId);
-  const last = [...summary.steps].reverse().find((step) => step.status === 'succeeded' || step.status === 'failed');
+  const wanted = typeof options.stepId === 'string' && options.stepId !== '' ? options.stepId : null;
+  const picked = wanted ? summary.steps.find((step) => step.id === wanted) : null;
+  if (wanted && !picked) throw new Error(`NOT_FOUND:${runId} 里没有步骤 ${wanted}（可用：${summary.steps.map((step) => step.id).join('、')}）`);
+  const last = picked ?? [...summary.steps].reverse().find((step) => step.status === 'succeeded' || step.status === 'failed');
   if (!last) return { runId, stepId: null, status: summary.status, output: null, error: null };
   if (last.status === 'succeeded') {
     const output = await hydrateOutput(runDirOf(runId), last.output ?? null);
@@ -1207,7 +1344,7 @@ export async function listRuns(limit = 20) {
   for (const runId of ids) {
     // 还在本进程里跑的 run 没有 summary.json，以前会被当「不存在」跳过：
     // 面板刚点完运行，列表里反而看不到这次运行。改成直接报它记录里的实时状态。
-    const live = runs.get(runId);
+    const live = runs.get(runKeyOf(runId));
     if (live && !live.summary) {
       list.push({
         runId,
@@ -1239,38 +1376,54 @@ export async function listRuns(limit = 20) {
 }
 
 /**
- * 取消：本进程的 run 直接 abort；不在本进程的，先写 logs/cancel.json 再按 run.json 里的 pid 结束进程。
- * 被结束的 run 没有 summary.json，下次 recoverRuns / inspect 会按 cancel.json 补成 cancelled。
+ * 取消：只做 run 级合作取消，不再按 pid 结束进程。
+ * 为什么：run.json 里的 pid 可能是 MCP 服务或面板，它们同时承载多条 run，
+ * 杀一个进程会把别人的任务一起带走。
+ *   - 本进程的 run：写取消标记 + abort，等它真的结束后按 summary 如实报。
+ *   - 别的进程的 run：只写标记，目标进程在下一步开始前会看到（runner 每步都查）。
+ * 取消请求 ≠ 已取消：没确认停下就报 cancelling，让调用方去 inspect。
  */
-export async function cancelRun(runId) {
+export async function cancelRun(runId, options = {}) {
   assertRunId(runId);
   await ensureRecovered();
   const dir = runDirOf(runId);
-  const record = runs.get(runId);
+  const record = runs.get(runKeyOf(runId));
 
   if (record && !record.summary) {
     await writeCancelFlag(dir);
     record.controller.abort();
-    return { runId, status: record.status, cancelled: true };
+    // 等一会儿确认真的停了；超时就如实说「还在停」
+    const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 5000;
+    if (record.done) {
+      await Promise.race([
+        record.done.catch(() => {}),
+        new Promise((resolve) => { const timer = setTimeout(resolve, waitMs); timer.unref?.(); }),
+      ]);
+    }
+    const status = record.summary?.status ?? record.status;
+    return {
+      runId,
+      status,
+      cancelRequested: true,
+      cancelled: status === 'cancelled',
+      ...(status === 'cancelled' ? {} : { note: '取消请求已生效，任务还没完全停下；用 inspect 看 status' }),
+    };
   }
 
   if (await existsFile(path.join(dir, 'logs', 'summary.json'))) {
     const summary = record?.summary ?? (await summaryFromDisk(runId));
-    return { runId, status: summary.status, cancelled: false };
+    return { runId, status: summary.status, cancelRequested: false, cancelled: false };
   }
 
   const meta = await readJsonFile(path.join(dir, 'run.json'));
   if (!meta) throw new Error(`UNKNOWN_RUN:${runId}`);
 
   await writeCancelFlag(dir);
-  let killed = false;
-  if (meta.pid && meta.pid !== process.pid && isAlive(meta.pid)) {
-    try {
-      process.kill(meta.pid);
-      killed = true;
-    } catch {
-      killed = false;
-    }
-  }
-  return { runId, status: killed ? 'cancelling' : 'cancel-requested', cancelled: true };
+  return {
+    runId,
+    status: 'cancelling',
+    cancelRequested: true,
+    cancelled: false,
+    note: '已写入取消标记。目标进程在下一步开始前停下；确认请用 inspect，别把这个当成已取消。',
+  };
 }

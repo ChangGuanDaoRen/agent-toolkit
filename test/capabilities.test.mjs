@@ -272,7 +272,7 @@ test('模型调用：本地假端点，schema 校验通过；第一次坏 JSON �
 });
 
 // 25
-test('跨进程取消：另一个进程里真在跑的 run，cancelRun 会写标记并按 pid 结束它，再补成 cancelled', async () => {
+test('跨进程取消：只写标记、不杀宿主进程；目标不合作时如实报 cancelling', async () => {
   const { spawn } = await import('node:child_process');
   const { pathToFileURL } = await import('node:url');
   const root = path.resolve(import.meta.dirname, '..');
@@ -321,18 +321,27 @@ test('跨进程取消：另一个进程里真在跑的 run，cancelRun 会写标
 
   const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
   const cancelled = await service.cancelRun(runId);
-  assert.equal(cancelled.cancelled, true);
-  assert.notEqual(cancelled.status, 'succeeded');
+  // 这个能力故意不接 signal（run: () => new Promise(() => {})）：跨进程取消只能发请求，
+  // 不能靠杀 pid——那个 pid 可能是同时承载多条 run 的宿主进程。
+  assert.equal(cancelled.cancelRequested, true);
+  assert.equal(cancelled.cancelled, false);
+  assert.equal(cancelled.status, 'cancelling');
+  assert.match(cancelled.note ?? '', /inspect/);
 
+  const marker = path.join(tmpRoot, 'runs', runId, 'logs', 'cancel.json');
+  assert.ok(await fs.stat(marker).then(() => true).catch(() => false), '取消标记要写进 run 目录');
+  // 宿主还在跑（没被我们杀掉）
   let exitTimer;
   const exitTimeout = new Promise((resolve) => {
-    exitTimer = setTimeout(() => resolve({ code: 'timeout' }), 10_000);
+    exitTimer = setTimeout(() => resolve({ code: 'timeout' }), 400);
   });
   const exitInfo = await Promise.race([exited, exitTimeout]);
   clearTimeout(exitTimer);
-  assert.notEqual(exitInfo.code, 'timeout', '取消后子进程应当退出');
+  assert.equal(exitInfo.code, 'timeout', '不合作的宿主进程不该被我们杀掉');
 
-  // 被结束的进程没来得及写 summary，recoverRuns 按 cancel.json 补成 cancelled
+  // 测试收尾：自己关掉子进程，再让 recoverRuns 按 cancel.json 补成 cancelled
+  child.kill();
+  await new Promise((resolve) => child.once('exit', resolve));
   await service.recoverRuns();
   const inspected = await service.inspectRun(runId);
   assert.equal(inspected.state, 'cancelled');

@@ -1,7 +1,12 @@
 // 函数「提炼」：把一批材料压成要点。
 // 系统提示词写在这个函数里，是它的一部分；调用方只能给「这次提炼什么口径」。
 // boundary=transform（不碰磁盘）、effect=net（要模型）、可重试（同样的输入重跑不改变世界）。
+import crypto from 'node:crypto';
 import { complete } from '../core/llm-client.mjs';
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
 
 const SYSTEM = `你是提炼器。输入里给你一批原始材料，你的唯一任务是把它们压成更短、更准的要点。
 如果输入里给了「输出形状」，以输出形状为准（结构化抽取时输出 JSON，不再一行一条）。
@@ -47,7 +52,9 @@ export async function run(input, ctx) {
     config: ctx?.config,
   });
 
-  // 给了 schema：text 也统一成解析后的规范 JSON（缩进两格），下游直接可写盘
+  // 给了 schema：text 也统一成解析后的规范 JSON（缩进两格），下游直接可写盘。
+  // outputSha256 必须按「最终给出去的那段文本」算；拿模型原始返回的哈希，
+  // 下游 verify-data 按交付文本复算就对不上。
   if (schema) {
     const text = JSON.stringify(result.json, null, 2);
     return {
@@ -56,7 +63,7 @@ export async function run(input, ctx) {
       model: result.model,
       usage: result.usage,
       promptSha256: result.promptSha256,
-      outputSha256: result.outputSha256,
+      outputSha256: sha256(text),
     };
   }
 
@@ -68,12 +75,13 @@ export async function run(input, ctx) {
     if (lines.length > Math.floor(maxPoints)) text = lines.slice(0, Math.floor(maxPoints)).join(String.fromCharCode(10));
   }
 
+  // 去空白、按条数截断之后，最终文本已经不是模型原文：哈希按最终文本重算。
   return {
     text,
     model: result.model,
     usage: result.usage,
     promptSha256: result.promptSha256,
-    outputSha256: result.outputSha256,
+    outputSha256: sha256(text),
   };
 }
 

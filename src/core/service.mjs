@@ -134,6 +134,7 @@ export const startRun = runner.startRun;
 export const resumeRun = runner.resumeRun;
 export const inspectRun = runner.inspectRun;
 export const getResult = runner.getResult;
+export const validateProgram = runner.validateProgram;
 export const cancelRun = runner.cancelRun;
 export const recoverRuns = runner.recoverRuns;
 export const listRuns = runner.listRuns;

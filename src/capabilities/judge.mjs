@@ -80,23 +80,39 @@ export async function run(input, ctx) {
   });
 
   const checks = result.json.checks;
-  if (checks.length !== rubric.length) {
+  if (!Array.isArray(checks) || checks.length !== rubric.length) {
     const err = new Error(`JUDGE_SHAPE:条数不符 ${checks.length}≠${rubric.length}`);
     err.retryable = false;
     throw err;
   }
+  // 逐条对齐清单：只数条数不够——模型可能把两条合并、换顺序、或改写成自己的话，
+  // 那样「第 3 条没过」就对不上用户写的第 3 条。这里要求 item 与清单原文一致。
+  for (let index = 0; index < rubric.length; index += 1) {
+    const got = String(checks[index]?.item ?? '').trim();
+    const want = String(rubric[index] ?? '').trim();
+    if (got !== want) {
+      const err = new Error(`JUDGE_SHAPE:第 ${index + 1} 条与验收清单不一致（期望「${want.slice(0, 30)}」，收到「${got.slice(0, 30)}」）`);
+      err.retryable = false;
+      throw err;
+    }
+  }
 
-  const failed = checks.filter((check) => !check.pass);
+  // ok 与 score 由程序按逐条结果重算，不信模型自报的分数
+  const passed = checks.filter((check) => check.pass === true).length;
+  const ok = passed === checks.length;
+  const score = Math.round((passed / checks.length) * 100);
+  const failed = checks.filter((check) => check.pass !== true);
   if (failed.length > 0) {
-    const err = new Error(`JUDGE_REJECTED:${failed.map((check) => check.item.slice(0, 20)).join(';')}`);
+    const err = new Error(`JUDGE_REJECTED:${failed.map((check) => String(check.item ?? '').slice(0, 20)).join(';')}`);
     err.retryable = false;
     // 只把没过的那几条带回去，再给个总数：全量 checks 会连着每条理由把上下文重填一遍。
     err.details = {
       ok: false,
-      score: result.json.score,
+      score,
       total: checks.length,
+      passed,
       failed: failed.map((check) => ({
-        item: check.item,
+        item: String(check.item ?? ''),
         reason: String(check.reason ?? '').slice(0, 200),
       })),
     };
@@ -104,8 +120,8 @@ export async function run(input, ctx) {
   }
 
   return {
-    ok: true,
-    score: result.json.score,
+    ok,
+    score,
     checks: checks.map((check) => ({
       item: check.item,
       pass: check.pass,

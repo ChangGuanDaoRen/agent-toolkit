@@ -10,6 +10,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { describeInputs } from './core/program-inputs.mjs';
+import { isInside } from './core/paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = path.dirname(HERE);
@@ -343,12 +344,41 @@ function readInputOf(ws, runId) {
   }
 }
 
+// 面板只收小 JSON（运行输入、取消、续跑）。给个上限，别让一个请求把内存吃光。
+const BODY_LIMIT = 2 * 1024 * 1024;
 async function readJsonBody(req) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > BODY_LIMIT) {
+      const error = new Error(`请求体超过 ${Math.round(BODY_LIMIT / 1024)}KB`);
+      error.statusCode = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
   const text = Buffer.concat(chunks).toString('utf8').trim();
   if (!text) return {};
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    const error = new Error('请求体不是合法 JSON');
+    error.statusCode = 400;
+    throw error;
+  }
+}
+
+// 浏览器跨站发起的写请求带 Origin；与本面板 Host 不一致就拒。curl / 脚本没有 Origin，放行。
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || origin === '') return true;
+  if (origin === 'null') return false;
+  try {
+    return new URL(origin).host === String(req.headers.host ?? '');
+  } catch {
+    return false;
+  }
 }
 
 async function handleApi(req, url, res) {
@@ -535,7 +565,8 @@ async function handleApi(req, url, res) {
     await inWorkshop(wsId, async (ws) => {
       const base = runDirOf(ws, decodeURIComponent(rest[1]));
       const full = path.resolve(base, rel);
-      if (!full.startsWith(base + path.sep)) { sendJson(res, { error: '越界' }, 400); return; }
+      // 真实路径判断：run 目录里放一个指向外面的链接也带不出去
+      if (!isInside(full, base)) { sendJson(res, { error: '越界' }, 400); return; }
       try {
         const text = fs.readFileSync(full, 'utf8');
         sendJson(res, { path: path.relative(base, full).split(path.sep).join('/'), text });
@@ -552,6 +583,10 @@ async function handleApi(req, url, res) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${port}`);
   try {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req)) {
+      sendJson(res, { error: '跨站请求被拒' }, 403);
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
       const handled = await handleApi(req, url, res);
       if (!handled) sendJson(res, { error: '没有这个接口' }, 404);
@@ -559,7 +594,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/assets/')) {
       const file = path.resolve(PUBLIC, `.${url.pathname}`);
-      if (file.startsWith(PUBLIC) && sendStatic(res, file)) return;
+      if (isInside(file, PUBLIC) && sendStatic(res, file)) return;
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('not found');
       return;
@@ -568,7 +603,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('public/index.html 不见了');
   } catch (error) {
-    sendJson(res, { error: String(error?.message ?? error) }, 500);
+    sendJson(res, { error: String(error?.message ?? error) }, error?.statusCode ?? 500);
   }
 });
 

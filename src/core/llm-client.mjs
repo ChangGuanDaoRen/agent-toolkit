@@ -118,16 +118,25 @@ export async function complete({ system, user, schema, model, temperature = 0, m
 
   let attempts = 0;
   let lastError = null;
+  // 修正调用也是真花钱：每次的 usage 都累加，别只返回最后一次（原来前几次的用量全丢了）
+  const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  const addUsage = (reported) => {
+    if (!reported || typeof reported !== 'object') return;
+    usage.prompt_tokens += reported.prompt_tokens ?? 0;
+    usage.completion_tokens += reported.completion_tokens ?? 0;
+    usage.total_tokens += reported.total_tokens ?? 0;
+  };
   while (attempts < REPAIR_ATTEMPTS) {
     attempts += 1;
     signal?.throwIfAborted?.();
     const result = await callOnce({ url, key, model: chosenModel, messages, temperature, maxTokens, thinking: llm.thinking, signal });
+    addUsage(result.usage);
 
     if (!schema) {
       return {
         text: result.content,
         model: result.model,
-        usage: result.usage,
+        usage: { ...usage },
         promptSha256,
         outputSha256: sha256(result.content),
         attempts,
@@ -152,7 +161,7 @@ export async function complete({ system, user, schema, model, temperature = 0, m
       text: result.content,
       json,
       model: result.model,
-      usage: result.usage,
+      usage: { ...usage },
       promptSha256,
       outputSha256: sha256(result.content),
       attempts,
