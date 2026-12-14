@@ -5,15 +5,70 @@
 // 硬约束与 write-file 一致：只能写本次运行的 stagingDir，路径按真实路径判（junction / symlink 带不出去），
 // 越界一个字节都不写。另外两条它自己必须守：
 //   1. 不悄悄覆盖原内容——只往尾部加；
-//   2. 并发写同一文件要有明确策略：同一台机器上，走跨进程锁（core/file-lock.mjs 的 withPathLock）串行；
-//      锁只在「本工程自己写的进程」之间有效——编辑器、别的程序不认这把锁，那种情况靠
+//   2. 并发写同一文件要有明确策略：走跨进程锁（core/file-lock.mjs 的 withPathLock）串行；
+//      锁只在本工程自己的进程之间有效——编辑器、别的程序不认这把锁，那种情况靠
 //      「追加是 O_APPEND 原子写 + 事后读回真实大小」兜住，并在回执里如实标出被外部改动过。
+//
+// 三个阶段的边界（取消与续跑的正确性全靠它）：
+//   A 提交前：参数校验、边界检查、建目录、读末尾字节。此阶段收到取消 → 直接抛 AbortError，
+//     磁盘上什么都没有，续跑重做这一步是安全的。
+//   B 提交中：实际 append。**不接运行信号**——一旦开始就让它写完，否则「写了一半被取消」
+//     会让调用方以为没写、续跑再写一遍，造成静默重复。写失败时如实报告可能已有部分写入。
+//   C 提交后：读全文算 sha256。此阶段收到取消**不再抛**：数据已经落盘，若把它报成 cancelled，
+//     Runner 会认为这一步没执行，resume 会再追加一次。所以这一步照常返回成功，并标
+//     cancelledAfterCommit=true 让调用方知道「取消发生在提交之后」。
 import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
 import { withPathLock } from '../core/file-lock.mjs';
+
+/**
+ * 算这一段要写的字节。换行规则（对应任务里那张表）：
+ *   原文件末尾有换行 + 追加内容末尾无换行 + newline:true → 追加内容 + '\n'
+ *   原文件末尾无换行 + 追加内容末尾无换行 + newline:true → '\n' + 追加内容 + '\n'
+ *   原文件末尾无换行 + 追加内容末尾有换行 + newline:true → '\n' + 追加内容
+ *   原文件末尾有换行 + 追加内容末尾有换行 + newline:true → 追加内容（不产生多余空行）
+ *   newline:false（任意组合）                              → 追加内容原样
+ * 空文件（长度 0）不算「末尾无换行」，不需要补分隔换行。
+ */
+export function buildAppendChunk(payload, { addNewline, fileEndsWithNewline }) {
+  if (payload.length === 0) return Buffer.alloc(0);
+  const payloadEndsWithNewline = payload[payload.length - 1] === 0x0a;
+  if (!addNewline) return Buffer.from(payload);
+  // fileEndsWithNewline: true 有换行 / false 没有 / null 文件是空的
+  const needLeading = fileEndsWithNewline === false;
+  const needTrailing = !payloadEndsWithNewline;
+  if (!needLeading && !needTrailing) return Buffer.from(payload);
+  return Buffer.concat([
+    ...(needLeading ? [Buffer.from('\n')] : []),
+    Buffer.from(payload),
+    ...(needTrailing ? [Buffer.from('\n')] : []),
+  ]);
+}
+
+/** 读文件末尾是否有换行：文件为空返回 null。 */
+async function fileEndsWithNewline(target, size) {
+  if (size === 0) return null;
+  const handle = await fsp.open(target, 'r');
+  try {
+    const tail = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(tail, 0, 1, size - 1);
+    if (bytesRead === 0) return null;
+    return tail[0] === 0x0a;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function sizeOf(target) {
+  try {
+    return (await fsp.stat(target)).size;
+  } catch {
+    return null;
+  }
+}
 
 export async function run(input, ctx) {
   const raw = input?.path;
@@ -49,23 +104,19 @@ export async function run(input, ctx) {
     throw new Error(`PATH_OUTSIDE_STAGING:${raw}`);
   }
 
-  // 内容：文本按 UTF-8，base64 按原始字节
   const buffer = typeof base64 === 'string' ? Buffer.from(base64, 'base64') : Buffer.from(text, 'utf8');
-  const addNewline = input?.newline !== false; // 默认补一个换行
-  const ensureDir = input?.createDirs !== false; // 默认允许建父目录（仍在 staging 内）
+  const addNewline = input?.newline !== false;
+  const ensureDir = input?.createDirs !== false;
 
+  /* ---------------- A：提交前（此阶段取消是安全的） ---------------- */
   ctx?.signal?.throwIfAborted?.();
-  // 父目录只在界内建：target 已经判过边界，mkdir 的每个祖先都落在 staging 里。
-  // 必须放在取锁之前——锁文件就建在目标同目录，目录不存在就没法落锁。
-  // EEXIST 可以吞（别的步骤刚建过）；权限不足、磁盘满、不是目录这些必须如实报——
-  // 以前一律 catch 成空函数，结果后面 append 报一个不相干的 ENOENT，排错方向全错。
   if (ensureDir) {
     try {
       await fsp.mkdir(path.dirname(target), { recursive: true });
     } catch (error) {
       // EEXIST 只在「那个路径确实是目录」时才没问题（并发步骤刚建过）。
       // 如果那是个文件、或者读不动，就必须报——否则后面会以 LOCK_FAILED:ENOENT
-      // 这种看不出原因的方式失败（实测就是这么暴露的）。
+      // 这种看不出原因的方式失败。
       let isDir = false;
       if (error?.code === 'EEXIST') {
         isDir = await fsp.stat(path.dirname(target)).then((stat) => stat.isDirectory()).catch(() => false);
@@ -79,9 +130,7 @@ export async function run(input, ctx) {
         throw err;
       }
     }
-  }
-
-  if (!ensureDir) {
+  } else {
     const dirStat = await fsp.stat(path.dirname(target)).catch(() => null);
     if (!dirStat) {
       const err = new Error(`APPEND_DIR_MISSING:${path.dirname(target)}（createDirs=false，父目录不存在）`);
@@ -92,11 +141,11 @@ export async function run(input, ctx) {
 
   return withPathLock(target, async () => {
     ctx?.signal?.throwIfAborted?.();
+
     let before = 0;
     try {
       before = (await fsp.stat(target)).size;
     } catch (cause) {
-      // 只有「文件不存在」可以当新建；权限之类直接报
       if (cause?.code !== 'ENOENT') {
         const err = new Error(`APPEND_STAT_FAILED:${raw}:${cause?.code ?? 'stat'} ${cause?.message ?? ''}`.trim());
         err.retryable = false;
@@ -105,61 +154,72 @@ export async function run(input, ctx) {
       }
     }
 
-    // 末尾换行：小文件直接读最后两个字节判断，避免整文件读进内存
+    const endsWithNewline = await fileEndsWithNewline(target, before).catch(() => null);
+    // 读末尾失败就当「不知道」；此时不补分隔换行，避免凭空多出一个空行
     const payload = Buffer.from(buffer);
-    let wrote = payload;
-    if (addNewline && payload.length > 0 && payload[payload.length - 1] !== 0x0a) {
-      // 已经有内容且末尾不是换行时先补一个，避免两条记录粘在一行
-      let needsLeading = false;
-      if (before > 0) {
-        const handle = await fsp.open(target, 'r');
-        try {
-          const tail = Buffer.alloc(2);
-          const { bytesRead } = await handle.read(tail, 0, 2, Math.max(0, before - 2));
-          needsLeading = bytesRead === 0 || tail[bytesRead - 1] !== 0x0a;
-        } finally {
-          await handle.close();
-        }
+    const wrote = buildAppendChunk(payload, { addNewline, fileEndsWithNewline: endsWithNewline });
+
+    // 提交点之前最后再确认一次取消：到这里之前磁盘上没有任何变化
+    ctx?.signal?.throwIfAborted?.();
+
+    /* ---------------- B：提交中（不接信号，开始就要写完） ---------------- */
+    if (wrote.length > 0) {
+      try {
+        await fsp.appendFile(target, wrote);
+      } catch (cause) {
+        // 写失败时可能已经写进去一部分（O_APPEND 是单次写，但底层仍可能短写）。
+        // 不能报「什么都没写」：把写入前的长度、尝试写入的字节数、失败后的真实长度都带上。
+        const afterFail = await sizeOf(target);
+        const detail = [
+          `APPEND_WRITE_FAILED:${raw}:${cause?.code ?? 'write'}`,
+          `（写入前 ${before} 字节，尝试写入 ${wrote.length} 字节`,
+          afterFail === null ? '，失败后读不到文件大小' : `，失败后实测 ${afterFail} 字节`,
+          '；可能已有部分写入，续跑前请先确认文件内容）',
+        ].join('');
+        const err = new Error(detail);
+        // 不可重试：重试/l盲目续跑都可能重复写入
+        err.retryable = false;
+        err.code = cause?.code;
+        err.committed = 'unknown';
+        throw err;
       }
-      wrote = needsLeading ? Buffer.concat([Buffer.from('\n'), payload, Buffer.from('\n')])
-        : Buffer.concat([payload, Buffer.from('\n')]);
     }
 
-    await fsp.appendFile(target, wrote, { signal: ctx?.signal });
+    /* ---------------- C：提交后（取消不再改变结论） ---------------- */
+    // 提交之后才算「已写入」，从这里开始的取消只影响「要不要继续等哈希」，不影响结论。
+    const committed = true;
+    let after = await sizeOf(target);
+    if (after === null) after = before + wrote.length;
 
-    // 真实大小：不能假定 before + wrote.length 就是磁盘上的字节数——别的程序可能同时改过这个文件。
-    // 这里以 stat 结果为准；与预期不一致时在回执里明确标出来（不静默）。
-    let actual = before + wrote.length;
-    try {
-      actual = (await fsp.stat(target)).size;
-    } catch {
-      // stat 读不到就退回预期值；下面读全文算 sha 时还会再暴露一次
-    }
+    // 测试用钩子：在「已写入、尚未算哈希」这个时刻插一刀，用来确定性地模拟
+    // 「提交完成后才收到取消」。生产路径不会传它。
+    if (typeof ctx?.afterCommit === 'function') await ctx.afterCommit();
 
-    // sha256 覆盖追加后的整文件，便于事后对账。
-    // 若读不回来（权限 / 盘错），不能说「追加失败」——字节已经写进去了；
-    // 也不能装作成功而没有 sha：单独报 APPEND_HASH_FAILED，并把已写入的字节数写进消息。
+    const cancelledAfterCommit = ctx?.signal?.aborted === true;
     let whole;
     try {
-      whole = await fsp.readFile(target, { signal: ctx?.signal });
+      // 故意不传 signal：数据已经落盘，这里被取消也不能把结论翻成「没执行」。
+      whole = await fsp.readFile(target);
     } catch (cause) {
-      if (cause?.name === 'AbortError') throw cause;
       const err = new Error(
-        `APPEND_HASH_FAILED:${raw}:${cause?.code ?? 'read'}（内容已追加 ${wrote.length} 字节，但整文件读不回来算不了 sha256：${cause?.message ?? ''}）`.trim(),
+        `APPEND_HASH_FAILED:${raw}:${cause?.code ?? 'read'}（内容已写入：写入前 ${before} 字节，写入 ${wrote.length} 字节，当前 ${after} 字节；但整文件读不回来算不了 sha256：${cause?.message ?? ''}）`.trim(),
       );
       err.retryable = false;
       err.code = cause?.code;
+      err.committed = committed;
       throw err;
     }
 
+    const actualSize = whole.length;
     return {
       path: target,
       bytes: wrote.length,
       beforeBytes: before,
-      afterBytes: actual,
+      afterBytes: actualSize,
       sha256: crypto.createHash('sha256').update(whole).digest('hex'),
       newline: addNewline,
-      ...(actual !== before + wrote.length
+      ...(cancelledAfterCommit ? { cancelledAfterCommit: true } : {}),
+      ...(actualSize !== before + wrote.length
         ? { concurrentWrite: true, expectedBytes: before + wrote.length }
         : {}),
     };
@@ -183,7 +243,7 @@ export const contract = {
       path: { type: 'string', description: '要追加的文件；相对路径以 stagingDir 为基准' },
       text: { type: 'string', description: '追加的 UTF-8 文本（与 base64 二选一）' },
       base64: { type: 'string', description: '追加的原始字节，base64 编码（与 text 二选一）' },
-      newline: { type: 'boolean', description: 'true（默认）时在末尾补换行；false 时原样接在后面' },
+      newline: { type: 'boolean', description: 'true（默认）时按以下规则补换行：原文件末尾缺换行先补一个分隔换行；追加内容末尾缺换行再补一个' },
       createDirs: { type: 'boolean', description: 'true（默认）时允许创建缺失的父目录（仍在 staging 内）' },
     },
   },
@@ -198,6 +258,7 @@ export const contract = {
       afterBytes: { type: 'number', minimum: 0 },
       sha256: { type: 'string' },
       newline: { type: 'boolean' },
+      cancelledAfterCommit: { type: 'boolean', description: '取消发生在写入之后（数据已落盘，按成功上报，续跑不会重复追加）' },
       concurrentWrite: { type: 'boolean', description: '写入期间文件被别的程序改过（afterBytes 与预期不一致）' },
       expectedBytes: { type: 'number', minimum: 0 },
     },

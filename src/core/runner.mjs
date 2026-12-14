@@ -17,6 +17,7 @@ import { loadInstances } from './instances.mjs';
 import { checkContext, isRepeatable } from './policy.mjs';
 import { validate } from './validate.mjs';
 import { isInside } from './paths.mjs';
+import { renameWithRetry } from './file-lock.mjs';
 import { hintFor } from './hints.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -442,9 +443,17 @@ function stepOutputRel(index, stepId) {
 /** 临时文件 + rename：进程在写一半时崩掉，也不会留下半截 JSON 被当成真数据。 */
 async function writeFileAtomic(file, text) {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  await fs.writeFile(tmp, text, 'utf8');
-  await fs.rename(tmp, file);
+  // 临时名必须足够唯一：同一毫秒里两次写同一个文件（面板并发、map 元素同时落盘）时，
+  // 只有 pid + 毫秒会撞名，两条写会抢同一个临时文件，最后一次 rename 留下别人的内容。
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(tmp, text, 'utf8');
+    await renameWithRetry(tmp, file);
+  } catch (error) {
+    // 失败就把自己这份临时文件收拾掉：不留认不出来的 .tmp（也别碰别人的：名字里带自己的随机串）
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /** 步骤成功就立刻把输出落盘：进程中途崩掉时，续跑还有这一步的实际输出可用。 */
@@ -1930,20 +1939,65 @@ async function waitForTerminal(runId, ms) {
 }
 
 /** 结束一个 run 的 worker 进程树（Windows 用 taskkill /T，别的平台直接 SIGKILL）。 */
-async function killTree(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return;
+/** 读一个 POSIX 进程的进程组 id：优先 /proc，其次 ps。读不到返回 null。 */
+async function posixPgid(pid) {
+  try {
+    const text = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
+    // 格式：pid (comm) state ppid pgrp ...；comm 里可能有空格和括号，所以从最后一个 ')' 往后切
+    const rest = text.slice(text.lastIndexOf(')') + 2).trim().split(/\s+/);
+    const pgrp = Number(rest[2]);
+    if (Number.isInteger(pgrp) && pgrp > 0) return pgrp;
+  } catch { /* 不是 Linux 或进程已经没了 */ }
+  try {
+    const out = await new Promise((resolve) => {
+      const child = spawn('ps', ['-o', 'pgid=', '-p', String(pid)], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      let text = '';
+      child.stdout.on('data', (chunk) => { text += chunk; });
+      child.on('error', () => resolve(''));
+      child.on('close', () => resolve(text));
+    });
+    const pgrp = Number(String(out).trim());
+    if (Number.isInteger(pgrp) && pgrp > 0) return pgrp;
+  } catch { /* 命令不存在 */ }
+  return null;
+}
+
+/**
+ * 结束一条 run 的进程树。
+ *   Windows：taskkill /T /F（连子孙一起）。
+ *   POSIX：worker 是用 detached:true 起的（setsid），所以它自己是进程组组长，
+ *          对它发 -pgid 就能带到它拉起的全部子孙。发之前先核对「它确实是组长」，
+ *          否则宁可按单 pid 杀，也不要误杀别人所在的进程组。
+ * 返回 { method, pid, pgid, groupVerified }，便于排查「到底杀了谁」。
+ */
+export async function killTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { method: 'noop', pid };
   if (process.platform === 'win32') {
     await new Promise((resolve) => {
       const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
       killer.on('error', () => resolve());
       killer.on('close', () => resolve());
     });
-    return;
+    return { method: 'taskkill-tree', pid };
+  }
+  const pgid = await posixPgid(pid);
+  if (pgid !== null && pgid === pid) {
+    try {
+      // 负号＝整个进程组。worker 是组长，组里只有它和它拉起的子孙，
+      // 不会碰到别的 run（每条 run 一个 detached worker，各自一个组）。
+      process.kill(-pid, 'SIGKILL');
+      return { method: 'process-group', pid, pgid, groupVerified: true };
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        console.warn(`[runner] 结束进程组失败（${pid}）：${error?.code ?? error}，退回单进程`);
+      }
+    }
   }
   try {
     process.kill(pid, 'SIGKILL');
+    return { method: 'pid', pid, pgid, groupVerified: false };
   } catch {
-    // 已经没了
+    return { method: 'already-gone', pid, pgid, groupVerified: false };
   }
 }
 
@@ -2107,3 +2161,7 @@ export async function executeRunDir(runDir) {
     process.removeListener('SIGINT', onSignal);
   }
 }
+
+// 仅测试用：导出内部写盘函数（断言「失败不留 .tmp」「并发临时名不撞」这类不变量）。
+// 生产代码不引用。
+export const __test = { writeFileAtomic };
