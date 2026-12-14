@@ -68,13 +68,21 @@ try {
   const checks = [
     ['执行前预览（步数）', '2 步'],
     ['执行前预览（写盘）', '写盘 1 步'],
-    ['工序 id', 'smoke'],
   ];
   for (const [label, needle] of checks) {
     const ok = typeof text === 'string' && text.includes(needle);
     console.log(`${ok ? '通过' : '失败'}  ${label}：${ok ? '有' : '没有'}「${needle}」`);
     if (!ok) failed = true;
   }
+  // 用量行只留关键数：工序 id 与运行次数等细节收进 title；id 仍在输入区标题上
+  const headPid = await page.evaluate(`document.querySelector('#inputHead .pid')?.textContent?.trim() ?? ''`);
+  const usageTitle = await page.evaluate(`document.querySelector('#cusage')?.title ?? ''`);
+  const idOk = headPid === 'smoke' && usageTitle.includes('smoke');
+  console.log(`${idOk ? '通过' : '失败'}  工序 id 在输入区标题与悬停说明里（head=${headPid}）`);
+  if (!idOk) failed = true;
+  const usageParts = (typeof text === 'string' ? text.split(' · ').filter(Boolean).length : 99);
+  console.log(`${usageParts <= 4 ? '通过' : '失败'}  用量行只留关键读数（${usageParts} 段）`);
+  if (usageParts > 4) failed = true;
   const runButton = await page.evaluate(`!!document.querySelector('#runBtn')`);
   console.log(`${runButton ? '通过' : '失败'}  运行键`);
   if (!runButton) failed = true;

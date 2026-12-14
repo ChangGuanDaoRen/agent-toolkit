@@ -10,6 +10,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { describeInputs } from './core/program-inputs.mjs';
+import crypto from 'node:crypto';
 import { isInside } from './core/paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -30,11 +31,28 @@ const workshopArg = argValue(process.argv.slice(2), '--workshop');
 // 扫哪些根目录由 MY_WORKSHOP_SCAN_ROOTS 指定（分号或逗号分隔，可以给多个）；
 // 不给就只扫仓库自身与桌面，别人克隆下来不会去翻作者机器上的私人目录。
 const SCAN_ROOTS = (process.env.MY_WORKSHOP_SCAN_ROOTS ?? [PROJECT, path.join(os.homedir(), 'Desktop')].join(';'))
-  .split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+  .split(/[;,]/).map((item) => item.trim()).filter(Boolean)
+  .map((item) => path.resolve(item));
 const SKIP_DIRS = new Set(['node_modules', '.git', 'temp']);
+// 往下扫几层：默认三层足够覆盖「桌面/项目/子项目」，又不会去翻整块盘。
+const SCAN_DEPTH = Number(process.env.MY_WORKSHOP_SCAN_DEPTH) >= 0
+  ? Number(process.env.MY_WORKSHOP_SCAN_DEPTH)
+  : 3;
 
 function slugOf(dir) {
   return path.basename(dir).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-|-$/g, '') || 'workshop';
+}
+
+/** 真实路径（大小写归一由平台决定）：同一目录用不同写法指过来时算同一个车间。 */
+function pathKeyOf(dir) {
+  let real = dir;
+  try { real = fs.realpathSync.native(dir); } catch { /* 目录可能刚好被删 */ }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+/** 路径身份后缀：basename 相同时用来区分两个不同路径的车间（稳定、与扫描顺序无关）。 */
+function pathTagOf(dir) {
+  return crypto.createHash('sha256').update(pathKeyOf(dir)).digest('hex').slice(0, 4);
 }
 
 function dataRootOf(dir) {
@@ -45,21 +63,25 @@ function dataRootOf(dir) {
   return own;
 }
 
-/** 自动发现：往上数三层，碰到 `.my-workshop` 就算一个车间；本工具自己的 data/runs 也算。 */
+/**
+ * 自动发现：从每个扫描根往下数有限层，碰到 `.my-workshop` 就算一个车间；
+ * 本工具自己的 data/runs 也算。同一个目录（真实路径相同）只算一次，
+ * **不同路径但 basename 相同的目录各自保留**——去重按路径，不按名字。
+ */
 function discoverWorkshops() {
   const out = [];
   const seen = new Set();
-  const push = (dir, name) => {
+  const push = (dir) => {
+    const key = pathKeyOf(dir);
+    if (seen.has(key)) return;
     const dataRoot = dataRootOf(dir);
     const hasRuns = fs.existsSync(path.join(dataRoot, 'runs'));
     const hasPrograms = fs.existsSync(path.join(dir, 'programs'));
     if (!hasRuns && !hasPrograms) return;
-    const id = slugOf(dir);
-    if (seen.has(id)) return;
-    seen.add(id);
-    out.push({ id, name: name ?? path.basename(dir), path: dir, dataRoot, programsDir: path.join(dir, 'programs') });
+    seen.add(key);
+    out.push({ path: dir, name: path.basename(dir), dataRoot, programsDir: path.join(dir, 'programs') });
   };
-  push(PROJECT, 'my-workshop');
+  push(PROJECT);
   const walk = (dir, depth) => {
     if (depth < 0) return;
     let entries = [];
@@ -72,43 +94,124 @@ function discoverWorkshops() {
       walk(full, depth - 1);
     }
   };
-  for (const root of SCAN_ROOTS) walk(root, 3);
+  for (const root of SCAN_ROOTS) walk(root, SCAN_DEPTH);
   return out;
 }
 
-function loadWorkshops() {
+/** workshops.json：手写清单，给了就只认清单（路径不存在的那条静默跳过，别让一个旧路径拖垮整页）。 */
+function readCustomList() {
   const custom = path.join(PROJECT, 'workshops.json');
-  let items = null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(custom, 'utf8'));
-    if (Array.isArray(parsed) && parsed.length) items = parsed;
-  } catch { /* 没有自定义清单就自动发现 */ }
-  if (!items) return discoverWorkshops();
-  return items.flatMap((item) => {
+  let parsed = null;
+  try { parsed = JSON.parse(fs.readFileSync(custom, 'utf8')); } catch { return null; }
+  if (!Array.isArray(parsed) || !parsed.length) return null;
+  return parsed.flatMap((item) => {
     const dir = path.resolve(String(item.path ?? ''));
     if (!fs.existsSync(dir)) return [];
-    return [{ id: String(item.id ?? slugOf(dir)), name: String(item.name ?? path.basename(dir)), path: dir, dataRoot: dataRootOf(dir), programsDir: path.join(dir, 'programs') }];
+    return [{
+      path: dir,
+      name: String(item.name ?? path.basename(dir)),
+      explicitId: item.id === undefined ? null : String(item.id),
+      dataRoot: dataRootOf(dir),
+      programsDir: path.join(dir, 'programs'),
+    }];
   });
 }
 
-const workshops = loadWorkshops();
-const byId = new Map(workshops.map((item) => [item.id, item]));
-if (workshopArg !== '') {
-  // 单车间模式：--workshop 就是要「只看这一个」，不管它是否也已经出现在自动发现的结果里。
-  // （旧写法是「给了一个已经发现的目录就照样列全部」，与 README 写的「只看这一个」相反。）
-  const dir = path.resolve(workshopArg);
-  if (!fs.existsSync(dir)) {
-    console.error(`--workshop 指的目录不存在：${dir}`);
-    process.exit(1);
+/**
+ * 给每条车间分配稳定 id：
+ *   - basename 在本次结果里唯一 → 就用 slug（URL 好看）；
+ *   - 有重名（不同路径同 basename）→ 全部加 `-<路径哈希4位>`，两个都能访问、互不覆盖；
+ *   - workshops.json 里显式写了 id 就尊重它。
+ * 同时记下「裸 slug → id」的别名：只有一个候选时，旧链接仍然打得开。
+ */
+function assignIds(entries) {
+  const bySlug = new Map();
+  for (const entry of entries) {
+    const slug = slugOf(entry.path);
+    bySlug.set(slug, (bySlug.get(slug) ?? 0) + 1);
   }
-  const single = { id: slugOf(dir), name: path.basename(dir), path: dir, dataRoot: dataRootOf(dir), programsDir: path.join(dir, 'programs') };
-  workshops.length = 0;
-  workshops.push(single);
-  byId.clear();
-  byId.set(single.id, single);
+  const alias = new Map();
+  for (const entry of entries) {
+    const slug = slugOf(entry.path);
+    entry.id = entry.explicitId ?? (bySlug.get(slug) > 1 ? `${slug}-${pathTagOf(entry.path)}` : slug);
+    const previous = alias.get(slug);
+    if (previous !== undefined && previous !== entry.id) {
+      alias.set(slug, '');
+      ambiguousSlugs.add(slug); // 有歧义：裸 slug 不猜，必须用带后缀的 id
+    } else if (!ambiguousSlugs.has(slug)) {
+      alias.set(slug, entry.id);
+    }
+  }
+  return alias;
 }
+
+const scanInfo = { roots: SCAN_ROOTS, depth: SCAN_DEPTH, source: workshopArg !== '' ? 'single' : 'auto' };
+const workshops = [];
+const byId = new Map();
+const idAlias = new Map();
+const ambiguousSlugs = new Set();
+
+/**
+ * （重新）构建车间清单。启动时调一次；面板刷新按钮也调它——这样运行期间新建的车间能被发现。
+ * 不重启进程：只换 workshops / byId / idAlias 这三样，SSE、静态文件、正在跑的 run 都不受影响。
+ * 已加载的工序表按路径继承下来，免得每次刷新都把几十个程序文件重读一遍。
+ */
+function rebuildWorkshops() {
+  const previous = new Map(workshops.map((ws) => [pathKeyOf(ws.path), ws]));
+  let entries;
+  if (workshopArg !== '') {
+    // 单车间模式：--workshop 就是要「只看这一个」，刷新也不扩成全部。
+    const dir = path.resolve(workshopArg);
+    if (!fs.existsSync(dir)) throw new Error(`--workshop 指的目录不存在：${dir}`);
+    entries = [{ path: dir, name: path.basename(dir), dataRoot: dataRootOf(dir), programsDir: path.join(dir, 'programs') }];
+    scanInfo.source = 'single';
+  } else {
+    const custom = readCustomList();
+    if (custom) { entries = custom; scanInfo.source = 'custom'; }
+    else { entries = discoverWorkshops(); scanInfo.source = 'auto'; }
+  }
+  const alias = assignIds(entries);
+  const next = entries.map((entry) => {
+    const old = previous.get(pathKeyOf(entry.path));
+    return {
+      ...entry,
+      programsLoadedAt: old?.programsLoadedAt,
+      programErrors: old?.programErrors ?? [],
+    };
+  });
+  const before = new Set(previous.keys());
+  const after = new Set(next.map((entry) => pathKeyOf(entry.path)));
+  const added = next.filter((entry) => !before.has(pathKeyOf(entry.path)));
+  const removed = [...previous.values()].filter((ws) => !after.has(pathKeyOf(ws.path)));
+
+  workshops.length = 0;
+  workshops.push(...next);
+  byId.clear();
+  for (const ws of workshops) byId.set(ws.id, ws);
+  idAlias.clear();
+  for (const [slug, id] of alias) if (id !== '') idAlias.set(slug, id);
+
+  return {
+    total: workshops.length,
+    added: added.map((entry) => ({ id: entry.id, name: entry.name, path: entry.path })),
+    removed: removed.map((entry) => ({ id: entry.id, name: entry.name, path: entry.path })),
+    roots: SCAN_ROOTS,
+    source: scanInfo.source,
+    single: workshopArg !== '',
+  };
+}
+
+/** 兼容旧链接：裸 slug 只在没有歧义时解析；有歧义就必须用带哈希的完整 id。 */
+function resolveWorkshopId(id) {
+  if (byId.has(id)) return id;
+  const aliased = idAlias.get(id);
+  return aliased ? aliased : id;
+}
+
+rebuildWorkshops();
 if (!workshops.length) {
-  console.error('没有可用的车间（目录里要有 programs/ 或 data/runs）');
+  console.error(`没有可用的车间（目录里要有 programs/ 或 data/runs）。当前扫描根：${SCAN_ROOTS.join('、')}`);
+  console.error('要扩大范围：设 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根目录），或在项目根写 workshops.json 列清单。');
   process.exit(1);
 }
 
@@ -120,10 +223,17 @@ let chain = Promise.resolve();
 // 工序表重装的冷却：面板每几百毫秒刷一次接口，重装一次要读几十个程序文件。
 // 1500ms 内复用上一次结果；起跑、显式刷新、以及上次装载有错时强制重装。
 const PROGRAMS_TTL_MS = 1500;
-function inWorkshop(id, fn, { reload = false } = {}) {
+function inWorkshop(rawId, fn, { reload = false } = {}) {
+  const id = resolveWorkshopId(rawId);
   const ws = byId.get(id);
   const run = async () => {
-    if (!ws) throw new Error(`没有这个车间：${id}`);
+    if (!ws) {
+      const error = new Error(ambiguousSlugs.has(rawId)
+        ? `有两个及以上同名车间，请用带后缀的 id：${workshops.filter((item) => slugOf(item.path) === rawId).map((item) => item.id).join('、')}`
+        : `没有这个车间：${rawId}${workshops.length ? `（现有：${workshops.map((item) => item.id).slice(0, 6).join('、')}）` : ''}`);
+      error.statusCode = 404;
+      throw error;
+    }
     process.env.MY_WORKSHOP_WORKSHOP_DIR = ws.path;
     process.env.MY_WORKSHOP_DATA_DIR = ws.dataRoot;
     process.env.MY_WORKSHOP_PROGRAMS_DIR = ws.programsDir;
@@ -397,6 +507,10 @@ async function handleApi(req, url, res) {
     // 显式刷新顺带把「进程已经没了、没留下 summary」的 run 补成 abandoned；
     // ensureRecovered 一个进程只补一次，长时间开着的面板得靠这个手动补。
     const recover = url.searchParams.get('recover') === '1';
+    const rescan = recover || url.searchParams.get('rescan') === '1';
+    // 刷新＝重新发现车间 + 恢复遗留运行。以前只做后者，所以面板运行期间新建的车间永远不出现，
+    // 界面却写着「重新扫一遍目录」。
+    const scan = rescan ? rebuildWorkshops() : { total: workshops.length, added: [], removed: [], roots: SCAN_ROOTS, source: scanInfo.source, single: workshopArg !== '' };
     if (recover) {
       for (const ws of workshops) {
         await inWorkshop(ws.id, () => service.recoverRuns(), { reload: false }).catch(() => []);
@@ -438,9 +552,9 @@ async function handleApi(req, url, res) {
 
     recent.sort((a, b) => String(b.startedAt ?? '').localeCompare(String(a.startedAt ?? '')));
     if (url.pathname === '/api/console') {
-      sendJson(res, { workshops: rows, recent: recent.slice(0, 12), today });
+      sendJson(res, { workshops: rows, recent: recent.slice(0, 12), today, scan });
     } else {
-      sendJson(res, { workshops: rows });
+      sendJson(res, { workshops: rows, scan });
     }
     return true;
   }
@@ -580,6 +694,7 @@ async function handleApi(req, url, res) {
       const runs = await service.listRuns(60);
       return {
         workshop: { id: ws.id, name: ws.name, path: ws.path, dataRoot: ws.dataRoot, programsDir: ws.programsDir },
+        scan: { roots: SCAN_ROOTS, depth: SCAN_DEPTH, source: scanInfo.source, single: workshopArg !== '', total: workshops.length },
         programs: programCatalog(ws, runs.runs ?? []),
         programErrors: ws.programErrors ?? [],
         capabilities: service.describeCapabilities(),
@@ -716,6 +831,21 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     sendJson(res, { error: String(error?.message ?? error) }, error?.statusCode ?? 500);
   }
+});
+
+server.on('error', (error) => {
+  // 启动失败说清「怎么办」：最常见的是端口已被占用（面板已经开着）。
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[panel] 端口 ${port} 已被占用：很可能本面板已经在运行了。`);
+    console.error(`  · 直接打开 http://${HOST}:${port} 就能用`);
+    console.error(`  · 想开第二个就换端口：node src/panel.mjs --port ${port + 1}`);
+  } else if (error.code === 'EACCES') {
+    console.error(`[panel] 没有权限监听端口 ${port}：换一个高位端口（--port ${port + 1}）。`);
+  } else {
+    console.error(`[panel] 监听失败：${error.message}（换端口用 --port <数字>）`);
+  }
+  console.error(`  · 原始错误：${error.code ?? ''} ${error.message}`.trim());
+  process.exit(1);
 });
 
 server.listen(port, HOST, () => {

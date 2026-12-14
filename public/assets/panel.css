@@ -1058,12 +1058,13 @@ button, input, select, textarea { font: inherit; }
 .section-title h2 { margin: 0; font-size: 15px; line-height: 24px; }
 .section-title .hint { margin: 0; }
 
-.member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(272px, 1fr)); gap: 14px; }
+.member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(272px, 100%), 1fr)); gap: 14px; }
 .member-card {
   position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
+  min-width: 0;   /* 网格项默认按内容撑开：长路径/长名字会把卡片顶出屏幕 */
   padding: 15px 18px 13px;
   border: 0;
   color: inherit;
@@ -1077,7 +1078,9 @@ button, input, select, textarea { font: inherit; }
 }
 .member-card:hover { transform: translateY(-1px); box-shadow: 0 0 0 .5px var(--hair-3), 0 6px 22px rgba(31, 30, 27, .09); }
 .member-card:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
-.member-card .top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--ink-3); font-size: 11.5px; line-height: 18px; }
+.member-card .top { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 8px; color: var(--ink-3); font-size: 11.5px; line-height: 18px; }
+.member-card .top > span:not(.grow) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member-card .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .member-card .top .grow { flex: 1; }
 .member-card .badge {
   padding: 1px 7px;
@@ -1126,6 +1129,8 @@ button, input, select, textarea { font: inherit; }
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
   color: var(--ink-3);
   font-size: 11.5px;
   line-height: 16px;
@@ -1321,3 +1326,11 @@ button, input, select, textarea { font: inherit; }
 .modal-field textarea { font-family: var(--mono); font-size: 12px; resize: vertical; }
 .modal-note { color: var(--ink-3); font-size: 11.5px; overflow-wrap: anywhere; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+/* 小屏：弹窗贴边、可滚动；底部按钮不会被挤出屏幕 */
+@media (max-width: 640px) {
+  .modal-mask { padding: 10px 8px 16px; }
+  .modal-box { width: 100%; padding: 12px 12px 14px; }
+  .modal-foot { position: sticky; bottom: -14px; padding: 8px 0 2px; background: var(--panel); }
+}
+/* 展开的完整输入：长行要能折，不撑破气泡 */
+.u-bubble .v.full { word-break: break-word; }

@@ -13,22 +13,37 @@ const el = (tag, className, text) => {
   return node;
 };
 
+// 状态用词与 my-agent 保持一致：同一件事在两个面板里不能叫两个名字。
+// abandoned 是「进程异常退出、没留下摘要」，所以显示成「已中断」而不是「进程没了」。
 const STATUS = {
-  succeeded: '完成',
+  succeeded: '已完成',
   failed: '失败',
-  running: '在跑',
-  pending: '等待',
+  running: '运行中',
+  pending: '等待执行',
+  cancelling: '正在停止',
   cancelled: '已取消',
-  abandoned: '进程没了',
+  abandoned: '已中断',
   skipped: '跳过',
 };
+const STATUS_TITLE = {
+  succeeded: '所有步骤都成功',
+  failed: '有步骤失败，展开运行记录看失败原因',
+  running: '正在跑',
+  pending: '已排队，等前面的步骤',
+  cancelling: '停止请求已发出，还在收尾',
+  cancelled: '这次运行被取消；已完成的步骤保留',
+  abandoned: '跑这条运行的进程异常退出，没有留下摘要',
+  skipped: '这一步被跳过',
+};
 const statusText = (status) => STATUS[status] ?? status ?? '—';
+const statusTitle = (status) => STATUS_TITLE[status] ?? statusText(status);
 const statusDot = (status) => (status === 'running' || status === 'pending' ? 'run'
   : status === 'succeeded' ? 'ok'
     : status === 'failed' ? 'bad' : 'idle');
 
 let workshops = [];
 let consoleData = { recent: [], today: { runs: 0, failed: 0, running: 0 } };
+let scanInfo = null;      // 后端告诉我们「扫了哪些根、往下几层、是自动发现还是手写清单」
 let overview = null;
 let programDetail = null;
 let wsId = '';
@@ -205,7 +220,13 @@ function renderCards() {
   const hint = $('wsHint');
   if (hint) hint.textContent = `${workshops.length} 个车间 · 点方框进入`;
   if (!workshops.length) {
-    grid.append(el('div', 'empty-note', '没有找到车间。一个车间＝一个有 .my-workshop 目录（或 data/runs）的项目目录。'));
+    const empty = el('div', 'empty-note');
+    empty.append(document.createTextNode('没有找到车间。一个车间＝一个有 .my-workshop 目录（或 data/runs、programs/）的项目目录。'));
+    if (scanInfo && !scanInfo.single) {
+      empty.append(el('div', 'hint', `当前扫描根：${(scanInfo.roots ?? []).join('、')}（往下 ${scanInfo.depth ?? 3} 层）`));
+      empty.append(el('div', 'hint', '要加入别的目录：设环境变量 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点「刷新」。'));
+    }
+    grid.append(empty);
     return;
   }
   for (const ws of workshops) {
@@ -290,6 +311,19 @@ function renderRuntime() {
   item('今日', `${consoleData.today?.runs ?? 0} 次运行`);
   item('今日失败', `${consoleData.today?.failed ?? 0} 次`);
   box.append(grid);
+
+  // 扫描范围要说清楚：默认只扫仓库自身与桌面，不是「整块盘」。想加目录得改配置。
+  const note = el('div', 'note');
+  if (scanInfo?.single) {
+    note.textContent = '单车间模式（启动时给了 --workshop）：只显示这一个车间，刷新也不会扩成全部。';
+  } else if (scanInfo?.source === 'custom') {
+    note.textContent = '车间清单来自项目根的 workshops.json（手写清单优先于自动扫描）。';
+  } else if (scanInfo) {
+    const roots = (scanInfo.roots ?? []).map((item) => String(item));
+    note.textContent = `扫描根：${roots.join('、') || '（无）'} · 往下 ${scanInfo.depth ?? 3} 层`;
+    note.title = '默认只扫仓库自身与桌面。要加入别的目录：设环境变量 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点刷新。';
+  }
+  if (note.textContent) box.append(note);
   const errors = workshops.flatMap((ws) => (ws.programErrors ?? []).map((entry) => `${ws.name}/${entry.program}：${entry.error}`));
   if (errors.length) {
     const warn = el('div', 'warn', `有 ${errors.length} 个工序装不上（改了程序文件但没通过校验）：${errors.slice(0, 3).join('；')}`);
@@ -327,7 +361,22 @@ function renderSearchHits(query) {
 
 function wireConsole() {
   const refreshBtn = $('consoleRefresh');
-  if (refreshBtn) refreshBtn.onclick = () => { workshops = []; refresh({ hard: true }); };
+  if (refreshBtn) {
+    // 刷新要真的重扫：请求带 recover=1&rescan=1，后端重新发现车间再回来；
+    // 按钮本身在等待期间变灰并改字，人一眼能看出「按到了、在扫」。
+    refreshBtn.onclick = async () => {
+      if (refreshBtn.disabled) return;
+      refreshBtn.disabled = true;
+      const label = refreshBtn.textContent;
+      refreshBtn.textContent = '扫描中…';
+      try {
+        await refresh({ hard: true, announce: true });
+      } finally {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = label;
+      }
+    };
+  }
   const search = $('search');
   if (!search) return;
   search.oninput = () => renderSearchHits(search.value);
@@ -448,14 +497,20 @@ function renderSide() {
 
 /* ---------------- 工序与车间操作 ---------------- */
 
-function modal(title, bodyNodes, actions) {
+function modal(title, bodyNodes, actions, { guard } = {}) {
   const mask = el('div', 'modal-mask');
   const box = el('div', 'modal-box');
+  // guard() 返回 false 就不关：填了一半的表单不能被一次误点清空。
+  const dismiss = () => {
+    if (guard && guard() === false) return;
+    mask.remove();
+  };
   const head = el('div', 'modal-head');
   head.append(el('div', 'modal-title', title));
   const close = el('button', 'modal-x', '×');
   close.type = 'button';
-  close.onclick = () => mask.remove();
+  close.title = '关闭';
+  close.onclick = () => dismiss();
   head.append(close);
   box.append(head);
   for (const node of bodyNodes) box.append(node);
@@ -468,7 +523,7 @@ function modal(title, bodyNodes, actions) {
   }
   box.append(foot);
   mask.append(box);
-  mask.onclick = (event) => { if (event.target === mask) mask.remove(); };
+  mask.onclick = (event) => { if (event.target === mask) dismiss(); };
   document.body.append(mask);
   setTimeout(() => box.querySelector('input, textarea')?.focus(), 30);
   return mask;
@@ -485,18 +540,69 @@ function field(label, value, { multiline = false, placeholder = '' } = {}) {
   return { wrap, input };
 }
 
+const PROGRAM_EXAMPLE = [
+  [
+    { id: 'read', capability: 'read-file', input: { path: '$input.from' } },
+    { id: 'save', capability: 'write-file', input: { path: 'out.txt', base64: '$steps.read.output.base64' } },
+  ],
+];
+
 function programModal() {
   const id = field('工序 id', '', { placeholder: '例如 pelican-draw，会写成 programs/<id>/' });
   const title = field('标题（可选）', '', { placeholder: '给人看的名字' });
-  const steps = field('步骤（JSON 数组，先用 validate 的方式检查）', JSON.stringify([
-    { id: 'read', capability: 'read-file', input: { path: '$input.from' } },
-  ], null, 2), { multiline: true });
-  modal('新建工序', [id.wrap, title.wrap, steps.wrap], [
-    ['取消', (mask) => mask.remove()],
+  const steps = field('步骤（JSON 数组；保存时自动校验）', JSON.stringify(PROGRAM_EXAMPLE[0], null, 2), { multiline: true });
+
+  // 说明放在输入框下面：字段名、引用写法、校验时机一次讲清，省得去翻文档。
+  const help = el('div', 'field-note');
+  help.append(document.createTextNode('每步三个字段：'));
+  help.append(el('span', 'mono', 'id'));
+  help.append(document.createTextNode('（这一步的名字，后面用它引用输出）、'));
+  help.append(el('span', 'mono', 'capability'));
+  help.append(document.createTextNode('（动作名，例如 read-file、write-file、draft）、'));
+  help.append(el('span', 'mono', 'input'));
+  help.append(document.createTextNode('（这一步的输入）。引用写法：'));
+  help.append(el('span', 'mono', '$input.字段'));
+  help.append(document.createTextNode(' 取这次运行的输入，'));
+  help.append(el('span', 'mono', '$steps.前面步骤id.output.字段'));
+  help.append(document.createTextNode(' 取上游输出；步骤只能引用它前面的步骤。保存时后端会用与运行相同的校验过一遍，不合法就不落盘。'));
+
+  const errBox = el('div', 'errbox hidden');
+  const showError = (message) => {
+    errBox.innerHTML = '';
+    const text = String(message ?? '');
+    const first = text.split(String.fromCharCode(10))[0];
+    errBox.append(el('div', 'head', '没建成，先改这里'));
+    errBox.append(el('div', 'msg', first));
+    const rest = text.split(String.fromCharCode(10)).slice(1).join(String.fromCharCode(10)).trim();
+    if (rest) errBox.append(el('pre', '', rest));
+    errBox.append(el('div', 'hint', '错误里带着 steps[i]，i 从 0 数：先看那一步的 capability 和 $steps 引用是否指向前面的步骤。'));
+    errBox.classList.remove('hidden');
+    steps.input.focus();
+  };
+
+  const dirty = () => {
+    const typed = id.input.value.trim() !== '' || title.input.value.trim() !== '' || steps.input.value.trim() !== JSON.stringify(PROGRAM_EXAMPLE[0], null, 2).trim();
+    if (typed && !confirm('工序还没创建，关掉就没了。确定关闭？')) return false;
+    return true;
+  };
+  modal('新建工序', [id.wrap, title.wrap, steps.wrap, help, errBox], [
+    ['取消', (mask) => { if (dirty()) mask.remove(); }],
     ['创建', async (mask, button) => {
+      errBox.classList.add('hidden');
       let parsed = null;
-      try { parsed = JSON.parse(steps.input.value); } catch (error) { toast(`步骤不是合法 JSON：${error.message}`); return; }
-      if (!Array.isArray(parsed)) { toast('步骤要是数组'); return; }
+      try {
+        parsed = JSON.parse(steps.input.value);
+      } catch (error) {
+        showError(`步骤不是合法 JSON：${error.message}`);
+        return;
+      }
+      if (!Array.isArray(parsed)) { showError('步骤要是一个 JSON 数组（外面那对方括号）'); return; }
+      if (!parsed.length) { showError('至少要有一个步骤'); return; }
+      const bad = parsed.findIndex((step) => !step || typeof step !== 'object' || typeof step.capability !== 'string' || step.capability === '');
+      if (bad >= 0) {
+        showError(`steps[${bad}] 缺少 capability：每一步都要写清用哪个动作（例如 {"id":"read","capability":"read-file","input":{...}}）`);
+        return;
+      }
       button.disabled = true;
       try {
         const out = await postJson(`/api/w/${encodeURIComponent(wsId)}/program`, { id: id.input.value.trim(), title: title.input.value.trim(), steps: parsed });
@@ -505,11 +611,11 @@ function programModal() {
         await refresh({ hard: true });
         go(`/w/${encodeURIComponent(wsId)}/p/${encodeURIComponent(out.id)}`);
       } catch (error) {
-        toast(`没建成：${error.message}`);
+        showError(error.message);
         button.disabled = false;
       }
     }, true],
-  ]);
+  ], { guard: dirty });
 }
 
 async function archiveProgram(programId) {
@@ -660,24 +766,77 @@ function paintElapsed() {
 
 /* ---------------- 正文：一次运行＝一段对话 ---------------- */
 
-function inputBubble(input) {
-  const row = el('div', 'u-row');
-  const stack = el('div', 'u-stack');
-  const bubble = el('div', 'u-bubble');
+/* 展开过完整输入的运行：刷新会重画 DOM，状态记在这里才不会一刷新就折回去。 */
+const expandedInputs = new Set();
+
+/** 一个输入值的摘要：长文本给前后片段与字数，数组给项数，对象给字段数。 */
+function inputSummaryOf(value) {
+  if (value === null) return 'null';
+  if (typeof value === 'string') {
+    const flat = value.replace(/\s+/g, ' ').trim();
+    if (flat.length <= 90) return flat;
+    return `${flat.slice(0, 54)}…${flat.slice(-26)}（共 ${value.length} 字）`;
+  }
+  if (Array.isArray(value)) return `数组 · ${value.length} 项`;
+  if (typeof value === 'object') {
+    const keys = Object.keys(value);
+    return `对象 · ${keys.length} 个字段${keys.length ? `（${keys.slice(0, 4).join('、')}${keys.length > 4 ? '…' : ''}）` : ''}`;
+  }
+  return String(value);
+}
+
+/** 这个值值不值得「展开看全文」：短字符串与标量没必要多一次点击。 */
+function inputNeedsExpand(value) {
+  if (typeof value === 'string') return value.length > 90 || value.includes('\n');
+  return Array.isArray(value) || (value !== null && typeof value === 'object');
+}
+
+function fullInputText(input) {
+  if (input === null || input === undefined) return '';
+  if (typeof input !== 'object') return String(input);
+  return JSON.stringify(input, null, 2);
+}
+
+/**
+ * 运行输入：默认只给字段名 + 摘要。
+ * 以前把每个字段的完整值直接铺开，一段长文/大 JSON 能把整段历史顶下去。
+ * 完整内容还在磁盘上，点「查看完整输入」才渲染，且不改变滚动位置（不调用 scrollToBottom）。
+ */
+function paintInputBubble(bubble, input, runId) {
+  bubble.innerHTML = '';
   const entries = input && typeof input === 'object' ? Object.entries(input) : [];
   if (!entries.length) {
     bubble.append(el('span', 'empty', '（没有输入，直接跑）'));
-  } else {
-    for (const [key, value] of entries) {
-      const kv = el('div', 'kv');
-      kv.append(el('span', 'k', key));
-      const shown = typeof value === 'string'
-        ? value
-        : Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n') : JSON.stringify(value);
-      kv.append(el('span', 'v', shown));
-      bubble.append(kv);
-    }
+    return;
   }
+  const expanded = expandedInputs.has(runId);
+  for (const [key, value] of entries) {
+    const kv = el('div', 'kv');
+    kv.append(el('span', 'k', key));
+    const text = expanded ? (typeof value === 'string' ? value : JSON.stringify(value, null, 2)) : inputSummaryOf(value);
+    const v = el('span', 'v', text);
+    if (expanded) v.classList.add('full');
+    kv.append(v);
+    bubble.append(kv);
+  }
+  if (entries.some(([, value]) => inputNeedsExpand(value))) {
+    const toggle = el('button', 'copy-btn', expanded ? '收起完整输入' : '查看完整输入');
+    toggle.type = 'button';
+    toggle.title = expanded ? '只留字段名与摘要' : '展开每个字段的完整内容（原始输入仍保存在运行目录里）';
+    toggle.onclick = () => {
+      if (expanded) expandedInputs.delete(runId);
+      else expandedInputs.add(runId);
+      paintInputBubble(bubble, input, runId);
+    };
+    bubble.append(toggle);
+  }
+}
+
+function inputBubble(input, runId = '') {
+  const row = el('div', 'u-row');
+  const stack = el('div', 'u-stack');
+  const bubble = el('div', 'u-bubble');
+  paintInputBubble(bubble, input, runId);
   stack.append(bubble);
   row.append(stack);
   return row;
@@ -883,7 +1042,7 @@ function runTurn(run, summary, input) {
   const steps = summary?.steps ?? run.steps ?? [];
   const status = summary?.status ?? run.status;
 
-  wrap.append(inputBubble(input));
+  wrap.append(inputBubble(input, run.runId));
 
   if (steps.length) {
     const box = el('div', 'steps');
@@ -1405,39 +1564,50 @@ function renderComposer({ forceInputs = false } = {}) {
   }
 }
 
+/**
+ * 输入卡下面那行：只留「这道工序有多大代价」的三个关键数（步数 / 模型调用 / 写盘），
+ * 外加真正需要注意的警告（未验收就交付、工序有问题）。
+ * 输入字段数、产物字段、运行次数、最近状态、存档来源都收进 title——要查的时候悬停就有，
+ * 不该和输入框抢视线。
+ */
 function renderUsage() {
   const node = $('cusage');
   if (!node) return;
   if (!programDetail) {
     node.textContent = '选一条工序后，这里会写它的规模与最近一次运行';
     node.title = '';
+    node.classList.remove('on', 'bad');
     return;
   }
   const runs = (overview?.runs ?? []).filter((run) => run.programId === progId);
   const last = runs[0] ?? null;
   const inputCount = programDetail.inputs?.length ?? 0;
-  const bits = [
-    programDetail.id,
-    `${programDetail.steps.length} 步`,
-    inputCount ? `${inputCount} 个输入` : '不用输入',
-  ];
   const preview = programDetail.preview;
+
+  const bits = [`${programDetail.steps.length} 步`];
   if (preview) {
-    // 模型调用要花钱：先告诉人这一步大概几次；map 的元素数运行前不知道，就标「至少」
-    bits.push(preview.modelCalls ? `模型调用 ${preview.modelCalls}${preview.modelCallsAtLeast ? '+' : ''} 次` : '不调模型');
+    // 模型调用要花钱：先说清大概几次；map 的元素数运行前不知道，就标「至少」
+    bits.push(preview.modelCalls ? `模型 ${preview.modelCalls}${preview.modelCallsAtLeast ? '+' : ''} 次` : '不调模型');
     if (preview.writes) bits.push(`写盘 ${preview.writes} 步`);
-    if ((preview.commits ?? []).length) bits.push(`交付 ${preview.commits.length} 步（不可逆）`);
-    if ((preview.outputFields ?? []).length) bits.push(`产物 ${preview.outputFields.join('、')}`);
-    if ((preview.warnings ?? []).some((item) => item.code === 'COMMIT_BEFORE_VERIFY')) bits.push('未验收就交付');
   }
+  if ((preview?.commits ?? []).length) bits.push(`交付 ${preview.commits.length} 步`);
+  if ((preview?.warnings ?? []).some((item) => item.code === 'COMMIT_BEFORE_VERIFY')) bits.push('未验收就交付');
   if (programDetail.previewError) bits.push('工序有问题，先修');
-  bits.push(`${programDetail.runs ?? runs.length} 次运行`);
-  if (last) bits.push(`最近${statusText(last.status)} ${fmtTime(last.startedAt)}`);
-  if (programDetail.source === 'archived') bits.push('按存档运行');
   node.textContent = bits.join(' · ');
-  node.classList.toggle('on', Boolean(programDetail.inputs?.length));
+
+  const detail = [
+    `工序 ${programDetail.id}`,
+    `${programDetail.steps.length} 步 · ${inputCount ? `${inputCount} 个输入` : '不用输入'}`,
+  ];
+  if ((preview?.outputFields ?? []).length) detail.push(`产物字段：${preview.outputFields.join('、')}`);
+  detail.push(`${programDetail.runs ?? runs.length} 次运行${last ? ` · 最近${statusText(last.status)} ${fmtTime(last.startedAt)}` : ''}`);
+  if (programDetail.source === 'archived') detail.push('只在运行存档里：按当时的步骤重跑');
+  if (programDetail.previewError) detail.push(`预检不过：${programDetail.previewError}`);
+  detail.push(overview?.workshop?.path ?? '');
+  node.title = detail.filter(Boolean).join(String.fromCharCode(10));
+
+  node.classList.toggle('on', Boolean(inputCount));
   node.classList.toggle('bad', Boolean(programDetail.previewError));
-  node.title = programDetail.previewError || (overview?.workshop?.path ?? '');
 }
 
 /* ---------------- 运行与停止 ---------------- */
@@ -1511,11 +1681,18 @@ async function runEmpty(programId) {
   }
 }
 
+/**
+ * 停止一次运行：后端已经区分「已确认停下 / 请求已发出但还在收尾 / 本来就已经结束」，
+ * 前端不能一律说「已请求停止」——那会让人以为任务已经停了。
+ * 也不提前把运行状态改成 cancelled：卡片只按后端返回的真实状态画。
+ */
 async function cancelRun(runId) {
   try {
-    await postJson(`/api/w/${encodeURIComponent(wsId)}/cancel`, { runId });
+    const out = await postJson(`/api/w/${encodeURIComponent(wsId)}/cancel`, { runId });
     runCache.delete(runId);
-    toast('已请求停止');
+    if (out?.cancelled === true) toast('已停止');
+    else if (out?.cancelRequested === true) toast('已请求停止，正在收尾');
+    else toast(`这条运行已经结束（${statusText(out?.status)}）`);
     await refresh();
   } catch (error) {
     toast(`停止失败：${error.message}`);
@@ -1554,14 +1731,24 @@ function pickProgram(routeProgram) {
   return ordered[0]?.id ?? programs[0].id;
 }
 
-async function refresh({ forceScroll = false, hard = false } = {}) {
+async function refresh({ forceScroll = false, hard = false, announce = false } = {}) {
   if (painting) return;
   painting = true;
   try {
     const route = parseRoute();
     if (!route.ws) {
-      const boot = await api(`/api/console${hard ? '?recover=1' : ''}`);
+      const boot = await api(`/api/console${hard ? '?recover=1&rescan=1' : ''}`);
       workshops = boot.workshops ?? [];
+      scanInfo = boot.scan ?? scanInfo;
+      if (announce && boot.scan) {
+        const added = boot.scan.added ?? [];
+        const removed = boot.scan.removed ?? [];
+        const bits = [`已重扫：${boot.scan.total ?? workshops.length} 个车间`];
+        if (added.length) bits.push(`新增 ${added.slice(0, 3).map((item) => item.name ?? item.id).join('、')}${added.length > 3 ? ` 等 ${added.length} 个` : ''}`);
+        if (removed.length) bits.push(`少了 ${removed.length} 个`);
+        if (!added.length && !removed.length) bits.push('没有变化');
+        toast(bits.join(' · '));
+      }
       consoleData = { recent: boot.recent ?? [], today: boot.today ?? { runs: 0, failed: 0, running: 0 } };
       wsId = '';
       progId = '';

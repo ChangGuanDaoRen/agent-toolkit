@@ -6,6 +6,86 @@
 设计前提：**执行体独立于任何会话**。程序跑在 `node src/main.mjs run ...` 这个进程里，
 会话（委员）只负责组工序、启动、看回执；杀会话不影响车间目录，也不影响已在跑的 run。
 
+## 快速开始（第一次用先看这一段）
+
+做完这八步，你会有一条自己跑通的工序；后面全是设计说明，可以回头再读。
+
+**1. 需要 Node.js 20 以上（本机实测 26.13）。** 不需要 `npm install`：本工程零依赖。
+
+```bash
+node --version     # 应 ≥ 20
+```
+
+**2. 准备一个车间目录。** 车间＝一个有 `programs/` 或 `.my-workshop/` 的普通目录，不放仓库里也行：
+
+```bash
+mkdir -p C:/work/my-shop/programs/hello
+```
+
+**3. 写一条最小的工序。** `programs/hello/manifest.json` 和 `program.json`：
+
+```json
+{ "title": "复制一段文字到文件" }
+```
+
+```json
+{
+  "steps": [
+    { "id": "read", "capability": "read-file", "input": { "path": "$input.from" } },
+    { "id": "save", "capability": "write-file", "input": { "path": "$input.to", "base64": "$steps.read.output.base64" } }
+  ]
+}
+```
+
+`$input.<字段>` 是这次运行的输入，`$steps.<前面步骤 id>.output.<字段>` 是上游输出；
+步骤只能引用它前面的步骤。保存时后端会用与运行同一套校验过一遍。
+
+**4. 启动面板。**
+
+```bash
+node src/panel.mjs                 # 默认只扫仓库自身与桌面
+```
+
+浏览器打开 `http://127.0.0.1:8791`。
+
+**5. 让自己的车间出现在列表里。** 面板不会翻整块硬盘。二选一：
+
+```bash
+# A. 环境变量（分号分隔多个根目录，往下扫 3 层）
+MY_WORKSHOP_SCAN_ROOTS="C:/work;C:/agent" node src/panel.mjs
+```
+
+```json
+// B. 仓库根的 workshops.json（手写清单，给了就优先于自动扫描）
+[ { "name": "我的车间", "path": "C:/work/my-shop" } ]
+```
+
+只想看一个车间：`node src/panel.mjs --workshop C:/work/my-shop`。
+面板开着时新建的车间，点右上角「刷新」就会重新扫一遍，不用重启。
+
+**6. 跑一次。** 先在车间目录里放一个 `in.txt`（`read-file` 默认只读车间内的文件；
+要读车间外的目录，在面板「设置 → 读根」里加上，或设环境变量 `MY_WORKSHOP_READ_ROOTS`）。
+左边点 `hello`，中栏填 `from`＝`in.txt`、`to`＝`out/a.txt`（写到 staging 里的相对路径），
+点右下角圆键（或 `Ctrl+Enter`）。
+
+**7. 看结果。** 运行结束后中栏会出现成品区、交付文件行和这次的输入。
+成品在 `data/output/<runId>/`，过程写在 `<车间>/.my-workshop/runs/<runId>/logs/`。
+
+**8. 失败、取消、续跑。**
+
+- 失败：红框里写清是哪一步、什么错、以及「按回执续跑」按钮——已成功的步骤不会重跑。
+- 取消：运行中按方块键（或 `Esc`）。已跑完的步骤保留，状态先显示「正在停止」，确认停下才变「已取消」。
+- 续跑：`node src/main.mjs resume <runId>`，或面板上那个按钮。
+
+命令行同样能跑（不启动面板）：
+
+```bash
+node src/main.mjs list                                   # 看有哪些能力与工序
+node src/main.mjs run hello '{"from":"in.txt","to":"out/a.txt"}'
+node src/main.mjs inspect <runId>
+```
+
+
 ## 目录
 
 ```

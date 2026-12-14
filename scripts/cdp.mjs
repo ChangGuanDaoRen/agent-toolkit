@@ -132,6 +132,8 @@ export async function openPage(browser, url, { timeoutMs = 20000 } = {}) {
     await sleep(150);
   }
   return {
+    /** 直接发一个 CDP 命令（Emulation.setDeviceMetricsOverride 这类没有便捷封装的方法用它）。 */
+    send: (method, params = {}) => call(method, params),
     async evaluate(expression, { awaitPromise = true, timeoutMs: evalTimeout = 15000 } = {}) {
       const out = await Promise.race([
         call('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, userGesture: true }),

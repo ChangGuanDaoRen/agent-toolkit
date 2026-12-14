@@ -8,6 +8,6 @@
     "test": "node --test",
     "mcp": "node src/mcp.mjs",
     "panel": "node src/panel.mjs",
-    "ui:check": "node scripts/ui-smoke.mjs"
+    "ui:check": "node scripts/ui-smoke.mjs && node scripts/ui-ux-check.mjs"
   }
 }
