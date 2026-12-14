@@ -179,10 +179,16 @@ function sameDay(iso) {
   return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
 }
 
+// 面板进程可能是旧版（/api/console 返回的是工序数量而不是数组）：
+// 前端不能因此整页崩，读到什么就按什么画。
+function programsOf(ws) {
+  return Array.isArray(ws?.programs) ? ws.programs : [];
+}
+
 function renderStats() {
   const box = $('stats');
   if (!box) return;
-  const programCount = new Set(workshops.flatMap((ws) => (ws.programs ?? []).map((program) => program.id))).size;
+  const programCount = new Set(workshops.flatMap((ws) => programsOf(ws).map((program) => program.id))).size;
   const running = consoleData.today?.running ?? 0;
   const failed = consoleData.today?.failed ?? 0;
   box.innerHTML = `
@@ -203,7 +209,7 @@ function renderCards() {
     return;
   }
   for (const ws of workshops) {
-    const programs = ws.programs ?? [];
+    const programs = programsOf(ws);
     // 卡片用 div + role：里面要放可点的工序 chip，button 里嵌 button 是无效结构。
     const card = el('div', 'member-card');
     card.dataset.ws = ws.id;
@@ -302,7 +308,7 @@ function renderSearchHits(query) {
   for (const ws of workshops) {
     const inWs = ws.name.toLowerCase().includes(q) || String(ws.path).toLowerCase().includes(q);
     if (inWs) found.push({ kind: '车间', title: ws.name, sub: ws.path, path: `/w/${encodeURIComponent(ws.id)}` });
-    for (const program of ws.programs ?? []) {
+    for (const program of programsOf(ws)) {
       if (program.id.toLowerCase().includes(q) || inWs) {
         found.push({ kind: '工序', title: program.id, sub: `${ws.name} · ${program.steps} 步${program.source === 'archived' ? ' · 按存档' : ''}`, path: `/w/${encodeURIComponent(ws.id)}/p/${encodeURIComponent(program.id)}` });
       }
@@ -384,6 +390,11 @@ function renderSide() {
   const archived = programs.length - installed;
   const label = el('div', 'side-label');
   label.append(el('span', '', '工序'), el('span', 'n', String(programs.length)));
+  const add = el('button', 'side-add', '＋ 新建');
+  add.type = 'button';
+  add.title = '新建一条工序（写到这个车间的 programs/ 下）';
+  add.onclick = () => programModal();
+  label.append(add);
   side.append(label);
 
   const list = el('div', 'side-list');
@@ -409,6 +420,7 @@ function renderSide() {
       itemMenu(more, [
         ['跑一次（不带输入）', () => runEmpty(program.id)],
         ['复制工序 id', () => copyText(program.id, '工序 id 已复制')],
+        ...(program.source === 'installed' ? [['归档工序', () => archiveProgram(program.id)]] : []),
       ]);
     };
     row.append(more);
@@ -434,6 +446,112 @@ function renderSide() {
   side.append(foot);
 }
 
+/* ---------------- 工序与车间操作 ---------------- */
+
+function modal(title, bodyNodes, actions) {
+  const mask = el('div', 'modal-mask');
+  const box = el('div', 'modal-box');
+  const head = el('div', 'modal-head');
+  head.append(el('div', 'modal-title', title));
+  const close = el('button', 'modal-x', '×');
+  close.type = 'button';
+  close.onclick = () => mask.remove();
+  head.append(close);
+  box.append(head);
+  for (const node of bodyNodes) box.append(node);
+  const foot = el('div', 'modal-foot');
+  for (const [label, run, primary] of actions) {
+    const button = el('button', `btn${primary ? ' primary' : ''}`, label);
+    button.type = 'button';
+    button.onclick = () => run(mask, button);
+    foot.append(button);
+  }
+  box.append(foot);
+  mask.append(box);
+  mask.onclick = (event) => { if (event.target === mask) mask.remove(); };
+  document.body.append(mask);
+  setTimeout(() => box.querySelector('input, textarea')?.focus(), 30);
+  return mask;
+}
+
+function field(label, value, { multiline = false, placeholder = '' } = {}) {
+  const wrap = el('label', 'modal-field');
+  wrap.append(el('span', '', label));
+  const input = multiline ? el('textarea') : el('input');
+  input.value = value ?? '';
+  if (placeholder) input.placeholder = placeholder;
+  if (multiline) input.rows = 10;
+  wrap.append(input);
+  return { wrap, input };
+}
+
+function programModal() {
+  const id = field('工序 id', '', { placeholder: '例如 pelican-draw，会写成 programs/<id>/' });
+  const title = field('标题（可选）', '', { placeholder: '给人看的名字' });
+  const steps = field('步骤（JSON 数组，先用 validate 的方式检查）', JSON.stringify([
+    { id: 'read', capability: 'read-file', input: { path: '$input.from' } },
+  ], null, 2), { multiline: true });
+  modal('新建工序', [id.wrap, title.wrap, steps.wrap], [
+    ['取消', (mask) => mask.remove()],
+    ['创建', async (mask, button) => {
+      let parsed = null;
+      try { parsed = JSON.parse(steps.input.value); } catch (error) { toast(`步骤不是合法 JSON：${error.message}`); return; }
+      if (!Array.isArray(parsed)) { toast('步骤要是数组'); return; }
+      button.disabled = true;
+      try {
+        const out = await postJson(`/api/w/${encodeURIComponent(wsId)}/program`, { id: id.input.value.trim(), title: title.input.value.trim(), steps: parsed });
+        mask.remove();
+        toast(`已新建 ${out.id}`);
+        await refresh({ hard: true });
+        go(`/w/${encodeURIComponent(wsId)}/p/${encodeURIComponent(out.id)}`);
+      } catch (error) {
+        toast(`没建成：${error.message}`);
+        button.disabled = false;
+      }
+    }, true],
+  ]);
+}
+
+async function archiveProgram(programId) {
+  if (!confirm(`归档工序「${programId}」？\n\n目录会移到 programs/_archived/ 下，运行存档不受影响。`)) return;
+  try {
+    const out = await postJson(`/api/w/${encodeURIComponent(wsId)}/program/${encodeURIComponent(programId)}/archive`, {});
+    toast(`已归档到 ${out.archivedTo}`);
+    if (programId === progId) go(`/w/${encodeURIComponent(wsId)}`);
+    else await refresh({ hard: true });
+  } catch (error) {
+    toast(`归档失败：${error.message}`);
+  }
+}
+
+async function settingsModal() {
+  let data;
+  try {
+    data = await api(`/api/w/${encodeURIComponent(wsId)}/settings`);
+  } catch (error) {
+    toast(`读设置失败：${error.message}`);
+    return;
+  }
+  const info = el('div', 'modal-note');
+  info.textContent = `车间 ${data.name} · ${data.path} · 程序目录 ${data.programsDir}`;
+  const roots = field('读根（一行一个目录；留空表示不额外限制）', (data.readRoots ?? []).join(String.fromCharCode(10)), { multiline: true });
+  modal('车间设置', [info, roots.wrap], [
+    ['取消', (mask) => mask.remove()],
+    ['保存', async (mask, button) => {
+      button.disabled = true;
+      try {
+        await postJson(`/api/w/${encodeURIComponent(wsId)}/settings`, { readRoots: roots.input.value.split(String.fromCharCode(10)).map((item) => item.trim()).filter(Boolean) });
+        mask.remove();
+        toast('已保存车间设置');
+        await refresh({ hard: false });
+      } catch (error) {
+        toast(`保存失败：${error.message}`);
+        button.disabled = false;
+      }
+    }, true],
+  ]);
+}
+
 /* ---------------- 头部 ---------------- */
 
 function renderHead() {
@@ -455,10 +573,13 @@ function renderHead() {
   const menu = el('button', 'menu-btn', '☰');
   menu.title = '工序列表';
   menu.onclick = () => toggleDrawer();
+  const settingsBtn = el('button', 'pill', '设置');
+  settingsBtn.title = '车间设置：路径、读根';
+  settingsBtn.onclick = () => settingsModal();
   const refreshBtn = el('button', 'pill', '刷新');
   refreshBtn.title = '重扫目录、重装工序表，并补上进程已消失的运行';
   refreshBtn.onclick = () => refresh({ hard: true });
-  acts.append(menu, refreshBtn);
+  acts.append(menu, settingsBtn, refreshBtn);
   head.append(acts);
 }
 

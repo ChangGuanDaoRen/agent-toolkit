@@ -473,6 +473,7 @@ async function buildSummary(record) {
   const summary = {
     runId: record.runId,
     programId: record.programId,
+    ...(record.model ? { model: record.model } : {}),
     programHash: record.programHash,
     workshopRoot: record.workshopRoot,
     status: record.status,
@@ -1112,6 +1113,8 @@ export async function startRun(programRef, input = {}, options = {}) {
     timedOut: false,
     runTimeoutMs,
     config: configSnapshot,
+    // 只留模型名（不含 key）：事后能证明这次跑的是哪个模型
+    model: typeof configSnapshot?.llm?.model === 'string' ? configSnapshot.llm.model : null,
     readRoots,
     stepTimeoutDefault,
     steps: program.steps.map((step) => ({ id: step.id, capability: step.capability, status: 'pending' })),

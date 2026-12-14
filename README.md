@@ -238,6 +238,7 @@ node src/main.mjs --workshop C:/projects/A run <programId> '<inputJson>'
 
 - 七个角色：`general`、`reasoning`、`coding`、`vision`、`long_context`、`extraction`、`judge`；`draft`、`extract`、`judge`、`draw`、`animate` 的输入都接受 `role`。
 - 显式 `model` 优先于 `role`；角色没配报 `MODEL_ROLE_UNSET` 并列出可用角色；角色名写错报 `MODEL_ROLE_UNKNOWN`。
+- my-agent 派来的实例会带 `MY_WORKSHOP_LLM_BASE_URL`、`MY_WORKSHOP_LLM_MODEL`、`MY_WORKSHOP_LLM_KEY` 与 `MY_WORKSHOP_LLM_THINKING`（JSON：`level`、`thinking`、`reasoning_effort`）；工人按这些发请求，不再读本机 `config.json` 的 llm。手动开的面板不带这些变量，照旧用自己的配置。
 - 角色只在配置里挑模型，不做自动路由：上游不可用就按原来的错误报，不悄悄换一个能力不兼容的模型。
 
 ## MCP

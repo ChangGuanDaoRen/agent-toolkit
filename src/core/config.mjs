@@ -46,6 +46,13 @@ function envOverrides() {
   }
   if (process.env.MY_WORKSHOP_LLM_KEY) env.key = process.env.MY_WORKSHOP_LLM_KEY;
   if (process.env.MY_WORKSHOP_LLM_MODEL) env.model = process.env.MY_WORKSHOP_LLM_MODEL;
+  // 由 my-agent 传进来的思考档位：委员选的是什么，工人就按什么发（不在这里重新猜厂商）
+  if (process.env.MY_WORKSHOP_LLM_THINKING) {
+    try {
+      const spec = JSON.parse(process.env.MY_WORKSHOP_LLM_THINKING);
+      if (spec && typeof spec === 'object') env.thinkingSpec = spec;
+    } catch { /* 坏 JSON 当没给，不拦启动 */ }
+  }
   return env;
 }
 

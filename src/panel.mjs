@@ -197,6 +197,15 @@ function archivedSteps(ws, programId, runIds = recentRunIds(ws)) {
  *   installed  本车间 programs/ 里有工装文件（可改、可跑）
  *   archived   只在某次运行的存档里（照样能按存档再跑一次）
  */
+function readWsSettings(ws) {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(ws.dataRoot, 'settings.json'), 'utf8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
 function programCatalog(ws, runs) {
   const latest = new Map();
   for (const run of runs) {
@@ -440,6 +449,66 @@ async function handleApi(req, url, res) {
     const wsId = decodeURIComponent(parts[2]);
     const action = parts[3];
     const body = await readJsonBody(req);
+
+    // 新建/改写一条工序：先按真实编译逻辑检一遍，再落盘（面板不再只能看不能建）
+    if (action === 'program' && !parts[4]) {
+      const id = String(body.id ?? '').trim();
+      if (!/^[A-Za-z0-9._\u4e00-\u9fa5-]{1,64}$/.test(id) || id === '.' || id === '..' || id.includes('..')) {
+        sendJson(res, { error: `工序 id 只能用字母、数字、下划线、中划线、点、汉字，1–64 字：${id}` }, 400);
+        return true;
+      }
+      const steps = Array.isArray(body.steps)
+        ? body.steps
+        : [{ id: 'read', capability: 'read-file', input: { path: '$input.from' } }];
+      const out = await inWorkshop(wsId, async (ws) => {
+        // 与运行/预检同一个 validateProgram：非法工序连文件都不写
+        service.validateProgram({ id, steps });
+        const dir = path.join(ws.programsDir, id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ title: String(body.title ?? '').trim() || id }, null, 2), 'utf8');
+        fs.writeFileSync(path.join(dir, 'program.json'), JSON.stringify({ steps }, null, 2), 'utf8');
+        await service.reloadPrograms();
+        return { id };
+      }, { reload: true });
+      sendJson(res, out);
+      return true;
+    }
+
+    // 归档一条工序：整目录移到 programs/_archived/<id>-时间，不再出现在工序列表（文件还在）
+    if (action === 'program' && parts[4] && parts[5] === 'archive') {
+      const id = decodeURIComponent(parts[4]);
+      const out = await inWorkshop(wsId, async (ws) => {
+        const dir = path.join(ws.programsDir, id);
+        if (!fs.existsSync(dir)) throw new Error(`UNKNOWN_PROGRAM:${id}（只在运行存档里的工序不能归档）`);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const dest = path.join(ws.programsDir, '_archived', `${id}-${stamp}`);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.renameSync(dir, dest);
+        await service.reloadPrograms();
+        return { id, archivedTo: dest };
+      }, { reload: true });
+      sendJson(res, out);
+      return true;
+    }
+
+    // 车间设置：先只存读根（跑运行与预检用），文件放在车间自己的数据目录
+    if (action === 'settings') {
+      const out = await inWorkshop(wsId, async (ws) => {
+        const readRoots = (Array.isArray(body.readRoots) ? body.readRoots : [])
+          .map((item) => String(item ?? '').trim()).filter(Boolean)
+          .map((item) => path.resolve(item));
+        for (const dir of readRoots) {
+          if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`读根不存在或不是目录：${dir}`);
+        }
+        const file = path.join(ws.dataRoot, 'settings.json');
+        fs.mkdirSync(ws.dataRoot, { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ readRoots, savedAt: new Date().toISOString() }, null, 2), 'utf8');
+        return { readRoots };
+      }, { reload: false });
+      sendJson(res, out);
+      return true;
+    }
+
     if (action === 'run') {
       const programId = String(body.program ?? '');
       const out = await inWorkshop(wsId, async (ws) => {
@@ -452,7 +521,8 @@ async function handleApi(req, url, res) {
           if (!archived) throw new Error(`UNKNOWN_PROGRAM:${programId}`);
           ref = archived.program;
         }
-        return service.startRun(ref, body.input ?? {});
+        const settings = readWsSettings(ws);
+        return service.startRun(ref, body.input ?? {}, settings.readRoots?.length ? { readRoots: settings.readRoots } : {});
       }, { reload: true });
       sendJson(res, { runId: out.runId });
       return true;
@@ -488,6 +558,21 @@ async function handleApi(req, url, res) {
   if (parts[1] !== 'w' || !parts[2]) return false;
   const wsId = decodeURIComponent(parts[2]);
   const rest = parts.slice(3);
+
+  if (rest[0] === 'settings') {
+    sendJson(res, await inWorkshop(wsId, async (ws) => {
+      const settings = readWsSettings(ws);
+      return {
+        name: ws.name,
+        path: ws.path,
+        dataRoot: ws.dataRoot,
+        programsDir: ws.programsDir,
+        readRoots: settings.readRoots ?? [],
+        savedAt: settings.savedAt ?? null,
+      };
+    }, { reload: false }));
+    return true;
+  }
 
   if (rest[0] === 'overview') {
     const reload = url.searchParams.get('refresh') === '1';

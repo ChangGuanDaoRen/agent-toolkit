@@ -46,11 +46,17 @@ function normalizeUsage(usage) {
   };
 }
 
-async function callOnce({ url, key, model, messages, temperature, maxTokens, thinking, signal }) {
+async function callOnce({ url, key, model, messages, temperature, maxTokens, thinking, thinkingSpec, signal }) {
   const body = { model, messages, temperature, stream: false };
   if (Number.isInteger(maxTokens)) body.max_tokens = maxTokens;
   // 本地推理模型（如 Qwen3.5）默认把 token 花在思考上，正文会为空；配置 thinking:false 时按 llama-server 约定关掉
   if (thinking === false) body.chat_template_kwargs = { enable_thinking: false };
+  // my-agent 传来的已解析档位（DeepSeek 的 thinking.type、网关的 reasoning_effort 等），原样发
+  if (thinkingSpec && typeof thinkingSpec === 'object') {
+    if (thinkingSpec.thinking && typeof thinkingSpec.thinking === 'object') body.thinking = thinkingSpec.thinking;
+    if (typeof thinkingSpec.reasoning_effort === 'string' && thinkingSpec.reasoning_effort !== '') body.reasoning_effort = thinkingSpec.reasoning_effort;
+    if (thinkingSpec.thinking === false) body.chat_template_kwargs = { enable_thinking: false };
+  }
 
   let response;
   try {
@@ -83,12 +89,8 @@ async function callOnce({ url, key, model, messages, temperature, maxTokens, thi
   }
 
   const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || content === '') {
-    const err = new Error('LLM_BAD_RESPONSE:choices[0].message.content 为空');
-    err.retryable = true;
-    throw err;
-  }
-  return { content, usage: normalizeUsage(data?.usage), model: data?.model ?? model };
+  // 空正文不在这里判死：可能是思考把 maxTokens 吃光了，交给上面带降级重试一次
+  return { content: typeof content === 'string' ? content : '', usage: normalizeUsage(data?.usage), model: data?.model ?? model };
 }
 
 /**
@@ -157,8 +159,26 @@ export async function complete({ system, user, schema, model, role, temperature 
   while (attempts < REPAIR_ATTEMPTS) {
     attempts += 1;
     signal?.throwIfAborted?.();
-    const result = await callOnce({ url, key, model: chosenModel, messages, temperature, maxTokens, thinking: llm.thinking, signal });
+    let result = await callOnce({ url, key, model: chosenModel, messages, temperature, maxTokens, thinking: llm.thinking, thinkingSpec: llm.thinkingSpec, signal });
     addUsage(result.usage);
+    // 思考开着、预算又小的时候，有的模型会把 maxTokens 全花在推理上，正文为空。
+    // 同一模型再试一次、只把思考关掉（不换模型），拿到正文总比交回空串强。
+    const spec = llm.thinkingSpec;
+    const thinkingActive = spec && (spec.thinking?.type === 'enabled' || (typeof spec.reasoning_effort === 'string' && spec.reasoning_effort !== ''));
+    if (result.content.trim() === '' && thinkingActive) {
+      result = await callOnce({
+        url, key, model: chosenModel, messages, temperature, maxTokens,
+        thinking: llm.thinking,
+        thinkingSpec: { ...spec, thinking: { type: 'disabled' }, reasoning_effort: null },
+        signal,
+      });
+      addUsage(result.usage);
+    }
+    if (result.content.trim() === '') {
+      const err = new Error('LLM_BAD_RESPONSE:choices[0].message.content 为空（关掉思考后仍为空）');
+      err.retryable = true;
+      throw err;
+    }
 
     if (!schema) {
       return {
