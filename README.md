@@ -24,7 +24,7 @@ data/output/<runId>/  成品区
 
 | 字段 | 取值 | 作用 |
 |---|---|---|
-| `boundary` | `observe` / `transform` / `produce` / `verify` / `commit` | 准不准写、准写哪个目录 |
+| `boundary` | `observe` / `transform` / `produce` / `verify` / `commit` / `organize` | 准不准写、准写哪个目录 |
 | `effect` | `pure` / `fs` / `net` | 碰不碰文件/网络；与重试、计量有关 |
 | `writes` | boolean | 必须与 boundary 自洽 |
 | `reversible` | boolean | 效果能不能撤销（commit 一律 false） |
@@ -36,8 +36,12 @@ data/output/<runId>/  成品区
 - `observe` / `transform` / `verify` 不许写。
 - `produce` 只能写 `ctx.stagingDir`。
 - `commit` 只能写 `ctx.outputDir`，或（给了 `to` 时）`ctx.workshopDir` 之内；effect 必须是 `fs`。
+- `organize` 只能动 `ctx.workshopDir` 之内（搬动 / 进回收站 / 撤回），且**不许碰** `.my-workshop` 自身；
+  它是为「整理工作区」单独定义的一档，不是给命名凑数：语义是先定好的
+  ——可恢复（进回收站，不永久删）、不碰本次运行的 input/staging/logs、目录删除要显式 `recursive`。
 
-**重试规则**：只有 `commit` 不可重复。其余能力遇到 `error.retryable === true` 补一次尝试。
+**重试规则**：`commit` 与 `organize` 不可重复执行（重复交付就是覆盖成品，重复搬动就是再搬一次），
+其余能力遇到 `error.retryable === true` 补一次尝试。这两类也不允许放进 `map`。
 `commit` 重复就是覆盖成品，所以它永不重试。
 
 ## 五个基函数

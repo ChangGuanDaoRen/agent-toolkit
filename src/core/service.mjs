@@ -228,6 +228,20 @@ const SUMMARIES = {
   'slice-text': '按标题或行号从长文里切一段',
   'replace-text': '按锚点改文本，返回改后全文与次数',
   'verify-number': '数值判：阈值、区间、期望值与误差范围',
+  // 第二阶段新增
+  'list-dir': '发现工作区里的文件：深度、类型、名称过滤、分页；不读内容',
+  'extract-document': 'PDF / DOCX / XLSX → 结构化文本（页、段落、表格、工作表）',
+  'append-file': '往暂存区文件尾部追加（JSONL/日志），不覆盖，回前后大小',
+  'diff-text': '两段文本的统一 diff：增删改行数与逐行内容',
+  // 第三阶段新增
+  'json-get': '按 JSON Pointer 或点路径取 JSON 字段',
+  'json-set': '按路径 set / create / delete JSON 字段（操作类型必须显式）',
+  'csv-parse': '真 CSV 解析：引号、字段内逗号与换行、BOM、列数不一致如实报',
+  'csv-build': '二维数组/对象数组 → CSV，必要时加引号，可带 BOM',
+  'array-transform': '数组过滤、排序、去重、取字段（白名单操作符，无表达式）',
+  'move-path': '工作区内移动文件/目录；同名默认改版本号，可覆盖前备份',
+  'delete-path': '删除进回收站（.my-workshop/trash/<runId>）并写清单，可恢复',
+  'restore-path': '把回收站里的文件搬回原位；原位置有东西时存成 .restored',
   extract: '把材料压成要点；给 schema 则做结构化抽取，输出 data',
   draft: '把材料排成成稿；超过 maxChars 自动重写一次',
   draw: '画一张 SVG（原样文本，剥壳交给 strip-fence）',
@@ -235,12 +249,21 @@ const SUMMARIES = {
   judge: '按验收清单做语义判定；可带 reference 对照原文',
 };
 
+/** 能力的一句话摘要：先看能力自己声明的 summary，再看服务端摘要表。
+ *  为什么要两处：新能力如果只加代码不加摘要，list 里就是一条空话，
+ *  Agent 只能去读 schema 猜用途——那等于「能调但不知道怎么用」。 */
+export function summaryOf(contract) {
+  const own = typeof contract.summary === 'string' ? contract.summary.trim() : '';
+  if (own !== '') return own;
+  return SUMMARIES[contract.id] ?? '';
+}
+
 function brief(contract) {
   const inputProps = contract.inputSchema?.properties ?? {};
   const outputs = Object.keys(contract.outputSchema?.properties ?? {});
   return {
     id: contract.id,
-    summary: SUMMARIES[contract.id] ?? '',
+    summary: summaryOf(contract),
     needs: contract.inputSchema?.required ?? Object.keys(inputProps),
     optional: Object.keys(inputProps).filter((key) => !(contract.inputSchema?.required ?? []).includes(key)),
     gives: outputs,
@@ -261,9 +284,11 @@ export function describeAll(detail = 'summary') {
   if (detail === 'full') {
     const full = (contract) => ({
       id: contract.id,
-      summary: SUMMARIES[contract.id] ?? '',
+      summary: summaryOf(contract),
       boundary: contract.boundary,
       effect: contract.effect,
+      writes: contract.writes,
+      reversible: contract.reversible,
       timeoutMs: contract.timeoutMs ?? null,
       inputSchema: contract.inputSchema,
       outputSchema: contract.outputSchema,
@@ -297,9 +322,11 @@ export function describeOne(id, detail = 'full') {
   if (detail === 'full') {
     return {
       id: contract.id,
-      summary: SUMMARIES[contract.id] ?? '',
+      summary: summaryOf(contract),
       boundary: contract.boundary,
       effect: contract.effect,
+      writes: contract.writes,
+      reversible: contract.reversible,
       timeoutMs: contract.timeoutMs ?? null,
       inputSchema: contract.inputSchema,
       outputSchema: contract.outputSchema,
