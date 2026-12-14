@@ -91,25 +91,52 @@ test('promote-file：目标路径落在「文件」下面时如实报错，不�
   );
 });
 
-test('promote-file：备份失败要报 PROMOTE_BACKUP_FAILED，且不该动原文件（POSIX）', { skip: process.platform === 'win32' ? 'Windows 上无法用 chmod 造出稳定的 EACCES' : false }, async () => {
+test('promote-file：目录不可写时如实报错（原码保留），且不动原文件（POSIX）', { skip: process.platform === 'win32' ? 'Windows 上无法用 chmod 造出稳定的 EACCES' : false }, async () => {
   const ctx = await makeCtx();
   await fs.writeFile(path.join(ctx.stagingDir, 'draft.txt'), '新版', 'utf8');
   const workshop = await scratch('err-perm-');
   await fs.writeFile(path.join(workshop, 'keep.txt'), '旧版', 'utf8');
-  await fs.chmod(workshop, 0o500); // 只读目录：备份文件建不出来
+  await fs.chmod(workshop, 0o500); // 只读目录：连锁文件都建不出来
   try {
     const { run } = await import(promoteUrl);
     await assert.rejects(
       () => run({ path: 'draft.txt', name: 'keep.txt', onConflict: 'overwrite' }, { ...ctx, workshopDir: workshop }),
       (error) => {
-        assert.match(error.message, /PROMOTE_BACKUP_FAILED|PROMOTE_STAT_FAILED/);
-        assert.ok(error.code, '要保留原始错误码');
+        // 这一步最先撞到的是「锁文件建不出来」。这在语义上是对的：拿不到锁就不该动目标。
+        // 关键是错误必须带着原始码（EACCES），不能伪装成「文件不存在」然后照写。
+        assert.match(error.message, /LOCK_FAILED|PROMOTE_BACKUP_FAILED|PROMOTE_STAT_FAILED/);
+        assert.equal(error.code, 'EACCES', `要保留原始错误码，实际 ${error.code}`);
         return true;
       },
     );
     assert.equal(await fs.readFile(path.join(workshop, 'keep.txt'), 'utf8'), '旧版', '失败时原文件不能被改');
   } finally {
     await fs.chmod(workshop, 0o700).catch(() => {});
+  }
+});
+
+test('promote-file：读取旧文件失败时报 PROMOTE_BACKUP_FAILED，不吞成「不存在」（POSIX）', { skip: process.platform === 'win32' ? 'Windows 上无法用 chmod 造出稳定的 EACCES' : false }, async () => {
+  const ctx = await makeCtx();
+  await fs.writeFile(path.join(ctx.stagingDir, 'draft.txt'), '新版', 'utf8');
+  const workshop = await scratch('err-backup-');
+  const target = path.join(workshop, 'keep.txt');
+  await fs.writeFile(target, '旧版', 'utf8');
+  await fs.chmod(target, 0o000); // 文件读不动，但目录可写：备份（拷贝）这一步会失败
+  try {
+    const { run } = await import(promoteUrl);
+    await assert.rejects(
+      () => run({ path: 'draft.txt', name: 'keep.txt', onConflict: 'overwrite' }, { ...ctx, workshopDir: workshop }),
+      (error) => {
+        assert.match(error.message, /PROMOTE_BACKUP_FAILED/);
+        assert.equal(error.code, 'EACCES');
+        return true;
+      },
+    );
+    // 原文件还在（读不动，但没被删、也没被覆盖）
+    const stat = await fs.stat(target);
+    assert.equal(stat.size, Buffer.byteLength('旧版'));
+  } finally {
+    await fs.chmod(target, 0o600).catch(() => {});
   }
 });
 
