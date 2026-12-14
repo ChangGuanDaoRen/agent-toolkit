@@ -10,6 +10,11 @@ const RULES = {
   verify: { canWrite: false },
   // 交付：默认落成品区；给了车间内路径时落车间（两者都算「交出去」，但都必须有明确根）
   commit: { canWrite: true, onlyInside: ['outputDir', 'workshopDir'] },
+  // 整理：在工作区授权根内搬动 / 回收文件。
+  //   - 只碰 workshopDir（不能碰 staging、不能碰 output）；
+  //   - 删除必须是可恢复的（进 .my-workshop/trash），所以允许写工作区；
+  //   - 不可重复执行：move 重复一次就是把同一个文件又搬一次（目标被覆盖、源可能没了）。
+  organize: { canWrite: true, onlyInside: 'workshopDir', notRepeatable: true },
 };
 
 // pure 只算不动；fs 碰文件系统；net 走网络（调模型、下载）。
@@ -21,11 +26,12 @@ export function hasBoundary(boundary) {
 
 /**
  * 重复执行这一步安不安全。
- * 只有 commit 不安全：它会把东西落到成品区，重复一次就是覆盖一次成品。
+ * commit 不安全：它会把东西落到成品区，重复一次就是覆盖一次成品。
+ * organize 也不安全：move 重复一次就是把同一个文件再搬一次（目标被覆盖、源可能已经没了）。
  * produce 写的是暂存区，内容由输入决定，重复写同一条是安全的；net 重复只是费钱。
  */
 export function isRepeatable(boundary) {
-  return boundary !== 'commit';
+  return RULES[boundary]?.notRepeatable !== true && boundary !== 'commit';
 }
 
 /** 注册期检查：boundary / writes / effect 三者必须自洽。 */

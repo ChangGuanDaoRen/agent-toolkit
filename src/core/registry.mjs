@@ -139,11 +139,12 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
     if (step.input !== undefined && (typeof step.input !== 'object' || step.input === null || Array.isArray(step.input))) {
       throw new Error(`PROGRAM_INVALID:${at}.input`);
     }
-    // map 会对每个元素重复执行同一步骤：commit 重复就是覆盖成品，直接禁止。
+    // map 会对每个元素重复执行同一步骤：commit 重复就是覆盖成品，organize 重复就是再搬一次
+    // （目标被覆盖、源可能已经没了），两者都直接禁止。
     if (step.map !== undefined) {
       const executable = getExecutable(step.capability);
-      if (executable.boundary === 'commit') {
-        throw new Error(`PROGRAM_INVALID:${at}.map：${step.capability} 是 commit，不可重复执行，不能用 map`);
+      if (executable.boundary === 'commit' || executable.boundary === 'organize') {
+        throw new Error(`PROGRAM_INVALID:${at}.map：${step.capability} 是 ${executable.boundary}，不可重复执行，不能用 map`);
       }
     }
     // concurrency 必须一起带下去：以前校验完就丢，runner 读 stepDef.concurrency 永远是 undefined，
