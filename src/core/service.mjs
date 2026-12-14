@@ -19,6 +19,7 @@ import {
   listCapabilities as registryListCapabilities,
   listBuiltins as registryListBuiltins,
   listPrograms as registryListPrograms,
+  markStandard,
 } from './registry.mjs';
 import { contract as readFileContract } from '../capabilities/read-file.mjs';
 import { contract as writeFileContract } from '../capabilities/write-file.mjs';
@@ -67,6 +68,10 @@ registerBuiltin(mergeTextContract.id, mergeTextContract);
 registerBuiltin(sliceTextContract.id, sliceTextContract);
 registerBuiltin(replaceTextContract.id, replaceTextContract);
 registerBuiltin(verifyNumberContract.id, verifyNumberContract);
+
+// 标准能力快照：独立 worker 只认这些 id（见 registry.isStandardCapability）。
+// 测试进程里临时注册的能力不在快照里，那条程序就只能在本进程执行。
+markStandard();
 
 // 程序根目录：全局在前，车间本地在后（后加载的覆盖同 id）
 function programRoots() {

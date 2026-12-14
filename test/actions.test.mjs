@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import * as service from '../src/core/service.mjs';
 import { run as mergeRun } from '../src/capabilities/merge-text.mjs';
 import { run as sliceRun } from '../src/capabilities/slice-text.mjs';
@@ -59,17 +62,20 @@ test('verify-number：区间、误差、非数字', async () => {
   await assert.rejects(() => verifyNumberRun({ value: 1, expected: 2 }), /VERIFY_NUMBER_TOLERANCE/);
 });
 
-test('read-file：车间根收紧，系统目录被拒、车间内可读', async () => {
+test('read-file：车间根收紧，界外被拒、车间内可读', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'my-workshop-read-'));
-  const inside = path.join(root, 'inside.txt');
-  await fs.writeFile(inside, '车间里的原料，至少十来个字节。', 'utf8');
+  const workshopDir = path.join(root, 'shop');
+  const outsideDir = path.join(root, 'outside');
+  await fs.mkdir(workshopDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(workshopDir, 'ok.txt'), '车间里的内容，够长就行', 'utf8');
+  await fs.writeFile(path.join(outsideDir, 'no.txt'), '界外内容', 'utf8');
   await assert.rejects(
-    () => readFileRun({ path: 'C:/Windows/win.ini' }, { workshopDir: root }),
+    () => readFileRun({ path: path.join(outsideDir, 'no.txt') }, { workshopDir }),
     /PATH_OUTSIDE_WORKSHOP/,
   );
-  const out = await readFileRun({ path: inside }, { workshopDir: root });
+  const out = await readFileRun({ path: path.join(workshopDir, 'ok.txt') }, { workshopDir });
   assert.ok(out.bytes > 10);
-  await fs.rm(root, { recursive: true, force: true });
 });
 
 test('类型校验：string 输出塞进 array 参数，提交时就拒', async () => {

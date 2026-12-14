@@ -86,25 +86,47 @@ export async function run(input, ctx) {
       throw err;
     }
     if (conflict === 'version') {
+      // 版本号必须排他占位：先 stat 再写会让两条并发交付同时选中同一个 -v2，互相覆盖。
+      // 用 open(candidate, 'wx') 原子创建当占位，抢不到就试下一个号。
       const parsed = path.parse(target);
+      let reserved = null;
       for (let version = 2; version <= 999; version += 1) {
         const candidate = path.join(parsed.dir, `${parsed.name}-v${version}${parsed.ext}`);
-        if (!(await fsp.stat(candidate).catch(() => null))) { finalTarget = candidate; break; }
+        const handle = await fsp.open(candidate, 'wx').catch(() => null);
+        if (!handle) continue;
+        await handle.close();
+        reserved = candidate;
+        break;
       }
-      if (finalTarget === target) {
+      if (!reserved) {
         const err = new Error(`FILE_EXISTS:${target}（同名版本已到 v999，请给一个明确的 to）`);
         err.retryable = false;
         throw err;
       }
+      finalTarget = reserved;
       renamed = true;
     } else {
+      // 备份名要真正唯一：时间戳只到秒，两条同秒覆盖会撞同一个备份名，旧成果就被后一条盖掉了。
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      backup = path.join(path.dirname(target), `.${path.basename(target)}.bak-${stamp}`);
-      await fsp.copyFile(target, backup);
+      const salt = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+      backup = path.join(path.dirname(target), `.${path.basename(target)}.bak-${stamp}-${salt}`);
+      await fsp.copyFile(target, backup, fs.constants.COPYFILE_EXCL);
     }
   }
 
-  await fsp.writeFile(finalTarget, buf, { signal: ctx?.signal });
+  // 最终写入：同目录临时文件 + rename。中途崩溃 / 取消时目标文件原样不动，
+  // 不会留下半截成品（Windows 的 rename 对已存在目标同样是替换语义）。
+  const temp = path.join(
+    path.dirname(finalTarget),
+    `.${path.basename(finalTarget)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  try {
+    await fsp.writeFile(temp, buf, { signal: ctx?.signal });
+    await fsp.rename(temp, finalTarget);
+  } catch (cause) {
+    await fsp.rm(temp, { force: true }).catch(() => {});
+    throw cause;
+  }
 
   return {
     path: finalTarget,

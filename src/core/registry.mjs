@@ -11,6 +11,31 @@ const capabilities = new Map();
 const builtins = new Map();
 const programs = new Map();
 
+// 「标准能力」快照：service.mjs 把内置工人与动作都注册完之后调用 markStandard()。
+// 用途只有一个：判断一条程序能不能交给独立 worker 进程执行。
+// 标准能力在每个进程里都有（worker 进程 import service.mjs 就有），
+// 测试或临时进程注册的能力只活在当前进程，交给 worker 会 UNKNOWN_CAPABILITY。
+let standardDefs = null;
+
+export function markStandard() {
+  standardDefs = new Map();
+  for (const [id, def] of capabilities) standardDefs.set(id, def);
+  for (const [id, def] of builtins) standardDefs.set(id, def);
+  return standardDefs.size;
+}
+
+/** 这个能力是不是标准能力（按对象身份认脸：同 id 被测试覆盖过也算非标准）。 */
+export function isStandardCapability(id) {
+  if (!standardDefs) return false;
+  let def = null;
+  try {
+    def = getExecutable(id);
+  } catch {
+    return false;
+  }
+  return standardDefs.get(id) === def;
+}
+
 // boundary 只有五种合法取值：
 //   observe 观察 / transform 纯变换 / produce 产出（可写暂存区）/ verify 校验 / commit 落盘（可写输出区）
 // effect 只有三种：pure 纯计算 / fs 文件 / net 网络。白名单在 policy.mjs，这里只引用。
@@ -121,7 +146,15 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
         throw new Error(`PROGRAM_INVALID:${at}.map：${step.capability} 是 commit，不可重复执行，不能用 map`);
       }
     }
-    return { id: step.id, capability: step.capability, input: step.input ?? {}, ...(step.map !== undefined ? { map: step.map } : {}) };
+    // concurrency 必须一起带下去：以前校验完就丢，runner 读 stepDef.concurrency 永远是 undefined，
+    // 步骤级并发设置静默退回默认 4。
+    return {
+      id: step.id,
+      capability: step.capability,
+      input: step.input ?? {},
+      ...(step.map !== undefined ? { map: step.map } : {}),
+      ...(step.concurrency !== undefined ? { concurrency: step.concurrency } : {}),
+    };
   });
 
   return { id, manifest: manifest ?? {}, steps };

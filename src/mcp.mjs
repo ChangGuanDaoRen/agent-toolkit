@@ -359,6 +359,23 @@ async function callTool(name, args = {}) {
   throw new Error(`UNKNOWN_TOOL:${name}`);
 }
 
+// 任务身份：runId 只在某个工作区的数据根下有意义，两个工作区完全可能撞出同一个 runId。
+// 所以每条带 runId 的回执都带上工作区根，委员据此建任务卡、生成正确的面板链接。
+function withIdentity(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const workshop = process.env.MY_WORKSHOP_WORKSHOP_DIR ?? null;
+  const runId = typeof value.runId === 'string'
+    ? value.runId
+    : (typeof value.summary?.runId === 'string' ? value.summary.runId : null);
+  if (runId === null) return value;
+  return {
+    ...value,
+    runId,
+    workshop,
+    ...(value.summary && typeof value.summary === 'object' ? { summary: { ...value.summary, workshop } } : {}),
+  };
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', async (line) => {
   if (!line.trim()) return;
@@ -396,7 +413,7 @@ rl.on('line', async (line) => {
       const name = params?.name;
       const args = params?.arguments ?? {};
       try {
-        const value = await callTool(name, args);
+        const value = withIdentity(await callTool(name, args));
         result(id, textResult(value));
       } catch (cause) {
         const payload = structuredError(cause);

@@ -9,8 +9,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getExecutable, getProgram, normalizeProgram } from './registry.mjs';
+import { getExecutable, getProgram, normalizeProgram, isStandardCapability } from './registry.mjs';
 import { loadConfig } from './config.mjs';
 import { loadInstances } from './instances.mjs';
 import { checkContext, isRepeatable } from './policy.mjs';
@@ -20,6 +21,8 @@ import { hintFor } from './hints.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, '..', '..');
+// 独立 worker 的入口：每 run 一个 detached 进程，工序不再绑在 MCP/面板/内核进程上
+const WORKER_ENTRY = path.join(HERE, 'worker.mjs');
 
 // 单步默认超时；能力合同里的 timeoutMs 优先
 const DEFAULT_STEP_TIMEOUT_MS = 300_000;
@@ -1018,7 +1021,7 @@ function resolveProgram(ref) {
  * 拆成两段是为了「拿到号就能取消」。
  * options.timeoutMs / stepTimeoutMs 覆盖整次运行与单步超时。
  */
-export async function startRun(programRef, input = {}, options = {}) {
+async function startRunLocal(programRef, input = {}, options = {}) {
   await ensureRecovered();
   const program = resolveProgram(programRef); // 不存在/不合格在这里就抛
   try {
@@ -1148,6 +1151,11 @@ export async function resumeRun(runId, options = {}) {
   const dir = runDirOf(runId);
   const summary = await getSummary(runId);
   if (summary.status === 'succeeded') throw new Error(`RUN_ALREADY_SUCCEEDED:${runId}`);
+  // 续跑只接受终态：对正在跑/刚起跑/正在取消的 run 续跑，会把同样的步骤再启动一遍，
+  // 有副作用的步骤（promote-file）会重复交付。
+  if (summary.status === 'running' || summary.status === 'pending' || summary.status === 'cancelling') {
+    throw new Error(`RUN_NOT_RESUMABLE:${runId} 现在是 ${summary.status}；只能续跑 failed / cancelled / abandoned 的运行（要停就先 cancel）`);
+  }
 
   const archived = await readJsonFile(path.join(dir, 'program.json'));
   if (!archived || !Array.isArray(archived.steps) || archived.unarchiveable === true) {
@@ -1204,7 +1212,12 @@ async function summaryFromDisk(runId) {
   try {
     return await readSummaryFile(file);
   } catch (err) {
-    if (err.code === 'ENOENT') throw new Error(`UNKNOWN_RUN:${runId}`);
+    if (err.code === 'ENOENT') {
+      // 独立进程还在跑：没有 summary 不等于没有这次运行，用事件日志现拼一份运行中的状态
+      const live = await liveSummaryFromDisk(runId).catch(() => null);
+      if (live) return live;
+      throw new Error(`UNKNOWN_RUN:${runId}`);
+    }
     throw err;
   }
 }
@@ -1368,7 +1381,9 @@ export async function inspectRun(runId, options = {}) {
     return { state: record.status, live: true, summary: options.verbose === true ? summary : trimSummary(summary) };
   }
   const summary = record?.summary ?? (await summaryFromDisk(runId));
-  return { state: summary.status, live: false, summary: options.verbose === true ? summary : trimSummary(summary) };
+  // 独立进程在跑时这份 summary 是从事件日志现拼的：如实标 live，别让调用方以为已经结束
+  const live = summary?.live === true;
+  return { state: summary.status, live, summary: options.verbose === true ? summary : trimSummary(summary) };
 }
 
 /**
@@ -1406,6 +1421,15 @@ export async function waitRun(runId, options = {}) {
   for (;;) {
     const summary = await summaryFromDisk(runId).catch(() => null);
     if (summary && summary.status !== 'running') return finish(false);
+    // 独立 worker 进程没了却没留下 summary：当场补一份（abandoned/cancelled），
+    // 否则等待方会一直停在 running 上，只能自己超时。
+    if (summary?.live === true) {
+      const meta = await readJsonFile(path.join(runDirOf(runId), 'run.json'));
+      const pid = Number(meta?.pid);
+      if (meta && !(Number.isInteger(pid) && pid > 0 && isAlive(pid))) {
+        await recoverRuns().catch(() => []);
+      }
+    }
     const left = timeoutMs - (Date.now() - startedMs);
     if (left <= 0) return finish(true);
     await sleep(Math.min(delay, left));
@@ -1521,7 +1545,9 @@ export async function listRuns(limit = 20) {
     try {
       summary = await readSummaryFile(path.join(runDirOf(runId), 'logs', 'summary.json'));
     } catch {
-      continue;
+      // 独立进程跑着、还没写 summary：按事件日志现拼一份运行中的状态，别当它不存在
+      summary = await liveSummaryFromDisk(runId).catch(() => null);
+      if (!summary) continue;
     }
     list.push({
       runId,
@@ -1579,11 +1605,367 @@ export async function cancelRun(runId, options = {}) {
   if (!meta) throw new Error(`UNKNOWN_RUN:${runId}`);
 
   await writeCancelFlag(dir);
+  // 每 run 一个独立进程（detached worker）：取消可以精确到这一条 run，不会连带别人的任务。
+  //   1. 先给合作取消的机会：写标记，等它自己在步骤边界停下（abort 会传给正在跑的能力）；
+  //   2. 等不到再结束这个 worker 进程树，最后按 cancel.json 补一份 cancelled 摘要。
+  const pid = Number(meta.pid);
+  const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 3000;
+  const alive = Number.isInteger(pid) && pid > 0 && isAlive(pid);
+  const settled = await waitForTerminal(runId, alive ? Math.min(1500, waitMs) : 200);
+  if (settled) return { runId, status: settled.status, cancelRequested: true, cancelled: settled.status === 'cancelled' };
+  if (alive && options.kill !== false) {
+    await killTree(pid);
+    await waitForTerminal(runId, 1500);
+  }
+  await recoverRuns().catch(() => []);
+  const summary = await summaryFromDisk(runId).catch(() => null);
+  const status = summary?.status ?? 'cancelling';
   return {
     runId,
-    status: 'cancelling',
+    status,
     cancelRequested: true,
-    cancelled: false,
-    note: '已写入取消标记。目标进程在下一步开始前停下；确认请用 inspect，别把这个当成已取消。',
+    cancelled: status === 'cancelled',
+    ...(status === 'cancelled' ? {} : { note: '取消请求已生效，任务还没完全停下；用 inspect 看 status' }),
   };
+}
+
+/* ---------------- 每 run 一个 detached worker：生命周期与 Agent/MCP 解耦 ---------------- */
+
+/**
+ * 这条程序能不能交给独立 worker：程序里每一步都是标准能力（service.mjs 注册的那批）。
+ * 测试或临时进程自己注册的能力只活在当前进程，交给 worker 必然 UNKNOWN_CAPABILITY，只能本进程跑。
+ * 环境变量 MY_WORKSHOP_INPROCESS=1 / 0 可以强制开关（排障用）。
+ */
+function shouldDetach(programRef) {
+  const asked = process.env.MY_WORKSHOP_INPROCESS;
+  if (asked === '1') return false;
+  if (asked === '0') return true;
+  let program = null;
+  try {
+    program = resolveProgram(programRef);
+  } catch {
+    return false; // 程序本身不合格：交给本进程路径抛原始错误，错误信息不变
+  }
+  return program.steps.every((step) => isStandardCapability(step.capability));
+}
+
+/** 起一次运行：默认交给独立 worker 进程，本进程只拿 runId 与「等到它结束」的 promise。 */
+export async function startRun(programRef, input = {}, options = {}) {
+  const forced = typeof options.detach === 'boolean' ? options.detach : null;
+  const detach = forced === null ? shouldDetach(programRef) : forced;
+  if (!detach) return startRunLocal(programRef, input, options);
+  return startRunDetached(programRef, input, options);
+}
+
+async function startRunDetached(programRef, input = {}, options = {}) {
+  const program = resolveProgram(programRef);
+  try {
+    validateReferences(program);
+  } catch (error) {
+    if (String(error?.message ?? '').startsWith('PROGRAM_')) throw error;
+  }
+  const inherited = Array.isArray(options.inherited) ? options.inherited : [];
+  for (let index = 0; index < inherited.length; index += 1) {
+    const expected = program.steps[index]?.id;
+    const actual = inherited[index]?.id;
+    if (!expected || expected !== actual) {
+      throw new Error(`RESUME_MISMATCH:第 ${index + 1} 步对不上——旧运行是 ${actual ?? '(无)'}，这份程序是 ${expected ?? '(无)'}`);
+    }
+  }
+  const resumedFrom = typeof options.resumedFrom === 'string' ? options.resumedFrom : null;
+  const { runId, dir } = await withAllocLock(allocateRun);
+
+  const inputDir = path.join(dir, 'input');
+  const stagingDir = path.join(dir, 'staging');
+  const logsDir = path.join(dir, 'logs');
+  const outputDir = path.join(dataRoot(), 'output', runId);
+  await fs.mkdir(inputDir, { recursive: true });
+  await fs.mkdir(stagingDir, { recursive: true });
+  await fs.mkdir(logsDir, { recursive: true });
+  await fs.mkdir(outputDir, { recursive: true });
+  await fs.writeFile(path.join(inputDir, 'input.json'), JSON.stringify(input, null, 2), 'utf8');
+  let archived;
+  try {
+    archived = JSON.stringify({ id: program.id, manifest: program.manifest ?? {}, steps: program.steps }, null, 2);
+  } catch {
+    archived = JSON.stringify({ id: program.id, unarchiveable: true }, null, 2);
+  }
+  await fs.writeFile(path.join(dir, 'program.json'), archived, 'utf8');
+
+  const startedAt = nowIso();
+  const programHash = safeProgramHash(program.steps);
+  const readRoots = options.readRoots
+    ?? String(process.env.MY_WORKSHOP_READ_ROOTS ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+  const stepTimeoutDefault = options.stepTimeoutMs
+    ?? (Number(process.env.MY_WORKSHOP_STEP_TIMEOUT_MS) || 0);
+  const workshopRoot = process.env.MY_WORKSHOP_WORKSHOP_DIR ? path.resolve(process.env.MY_WORKSHOP_WORKSHOP_DIR) : null;
+  const runTimeoutMs =
+    options.timeoutMs ?? (Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) > 0 ? Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) : 0);
+
+  // spec：父进程交给 worker 的全部上下文。只有调用方显式传了 config 才随它落盘，
+  // 否则 worker 自己读配置文件（同一份环境变量），密钥不额外写盘。
+  await fs.writeFile(
+    path.join(logsDir, 'spec.json'),
+    JSON.stringify(
+      {
+        // 身份字段也写进 spec：worker 只读 spec 就能开工，不必与父进程抢 run.json
+        // （run.json 是 spawn 之后才写的，供别的进程判活；worker 不能依赖它的时序）
+        runId,
+        programId: program.id,
+        programHash,
+        startedAt,
+        resumedFrom,
+        steps: program.steps.map((step) => ({ id: step.id, capability: step.capability })),
+        readRoots,
+        stepTimeoutDefault,
+        runTimeoutMs,
+        workshopRoot,
+        stepTimeoutMs: Number.isFinite(options.stepTimeoutMs) ? options.stepTimeoutMs : null,
+        inherited,
+        ...(options.config ? { config: options.config } : {}),
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  // detached + unref + stdio ignore：父进程（MCP/面板/CLI）退出、重启、断连都不影响这条 run。
+  const child = spawn(process.execPath, [WORKER_ENTRY, dir], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, MY_WORKSHOP_WORKER: '1' },
+  });
+  child.on('error', () => {});
+  child.unref();
+
+  // run.json 的 pid 是 worker 的，不是父进程的：另一个进程据此能判断这条 run 还活着。
+  await fs.writeFile(
+    path.join(dir, 'run.json'),
+    JSON.stringify(
+      {
+        runId,
+        programId: program.id,
+        pid: child.pid ?? null,
+        startedAt,
+        programHash,
+        workshopRoot,
+        runTimeoutMs,
+        resumedFrom,
+        steps: program.steps.map((step) => ({ id: step.id, capability: step.capability })),
+        exec: 'worker',
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  const done = watchRun(runId);
+  return { runId, done };
+}
+
+/** 等一条别的进程在跑的 run：读盘退避（50ms→500ms），进程没了就补摘要，不让等待方空转。 */
+async function watchRun(runId) {
+  const startedMs = Date.now();
+  let delay = 50;
+  for (;;) {
+    const summary = await summaryFromDisk(runId).catch(() => null);
+    if (summary && summary.status !== 'running' && summary.status !== 'pending') return summary;
+    if (Date.now() - startedMs > 1200) {
+      const meta = await readJsonFile(path.join(runDirOf(runId), 'run.json'));
+      const pid = Number(meta?.pid);
+      if (meta && !(Number.isInteger(pid) && pid > 0 && isAlive(pid))) {
+        await recoverRuns().catch(() => []);
+        const settled = await summaryFromDisk(runId).catch(() => null);
+        if (settled && settled.status !== 'running' && settled.status !== 'pending') return settled;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    delay = Math.min(500, Math.round(delay * 1.5));
+  }
+}
+
+/** 等终止态：有 summary（或现拼的状态不是 running/pending）就回；超时回 null。 */
+async function waitForTerminal(runId, ms) {
+  const deadline = Date.now() + Math.max(0, ms);
+  for (;;) {
+    const summary = await summaryFromDisk(runId).catch(() => null);
+    if (summary && summary.status !== 'running' && summary.status !== 'pending') return summary;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+}
+
+/** 结束一个 run 的 worker 进程树（Windows 用 taskkill /T，别的平台直接 SIGKILL）。 */
+async function killTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    await new Promise((resolve) => {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      killer.on('error', () => resolve());
+      killer.on('close', () => resolve());
+    });
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // 已经没了
+  }
+}
+
+/**
+ * 运行中的状态快照：没有 summary.json 时用事件日志现拼一份。
+ * 为什么要它：独立进程还没跑完时盘上只有事件，跨进程的 inspect / wait / status
+ * 以前会当成 UNKNOWN_RUN 或干脆跳过这条 run。
+ */
+async function liveSummaryFromDisk(runId) {
+  const dir = runDirOf(runId);
+  const meta = await readJsonFile(path.join(dir, 'run.json'));
+  const events = await readEventsOf(dir);
+  if (!meta && events.length === 0) return null;
+  const steps = (meta?.steps ?? []).map((step) => ({ id: step.id, capability: step.capability, status: 'pending' }));
+  const byId = new Map(steps.map((step) => [step.id, step]));
+  const progress = new Map();
+  for (const event of events) {
+    if (typeof event?.stepId !== 'string') continue;
+    const step = byId.get(event.stepId);
+    if (!step) continue;
+    if (event.status === 'element_started') {
+      const current = progress.get(step.id) ?? { total: event.total ?? 0, started: 0, running: 0, done: 0, succeeded: 0, failed: 0 };
+      current.total = event.total ?? current.total;
+      current.started += 1;
+      current.running += 1;
+      progress.set(step.id, current);
+      step.mapped = true;
+      step.progress = current;
+      if (step.status === 'pending') step.status = 'running';
+      continue;
+    }
+    if (event.status === 'element_succeeded' || event.status === 'element_failed') {
+      const current = progress.get(step.id) ?? { total: event.total ?? 0, started: 0, running: 0, done: 0, succeeded: 0, failed: 0 };
+      current.running = Math.max(0, current.running - 1);
+      current.done += 1;
+      if (event.status === 'element_succeeded') current.succeeded += 1;
+      else current.failed += 1;
+      progress.set(step.id, current);
+      step.mapped = true;
+      step.progress = current;
+      continue;
+    }
+    if (event.status === 'running' || event.status === 'retrying') {
+      step.status = 'running';
+      continue;
+    }
+    if (event.status === 'succeeded' || event.status === 'failed' || event.status === 'cancelled' || event.status === 'skipped') {
+      step.status = event.status;
+      if (event.durationMs !== undefined) step.durationMs = event.durationMs;
+      if (event.attempts !== undefined) step.attempts = event.attempts;
+      if (event.attempt !== undefined) step.attempts = event.attempt;
+      if (event.error) {
+        step.error = event.error;
+        step.errorCode = event.errorCode ?? errorCodeOf(event.error);
+      }
+    }
+  }
+  return {
+    runId,
+    programId: meta?.programId ?? null,
+    programHash: meta?.programHash ?? null,
+    workshopRoot: meta?.workshopRoot ?? null,
+    status: 'running',
+    startedAt: meta?.startedAt ?? events[0]?.at ?? nowIso(),
+    endedAt: null,
+    live: true,
+    pid: meta?.pid ?? null,
+    steps,
+  };
+}
+
+/**
+ * worker 进程的入口函数：从 run 目录把上下文全部读回来，接着跑完并写 summary。
+ * 父进程只负责建目录与 spawn，工序本体在这里执行。
+ */
+export async function executeRunDir(runDir) {
+  const logsDir = path.join(runDir, 'logs');
+  const spec = (await readJsonFile(path.join(logsDir, 'spec.json'))) ?? {};
+  const meta = await readJsonFile(path.join(runDir, 'run.json'));
+  const program = await readJsonFile(path.join(runDir, 'program.json'));
+  const input = (await readJsonFile(path.join(runDir, 'input', 'input.json'))) ?? {};
+  // 身份一律以 spec 为准（spec 在 spawn 之前就写好了），run.json 只是兼容旧目录的备份来源
+  const info = {
+    runId: spec.runId ?? meta?.runId ?? path.basename(runDir),
+    programId: spec.programId ?? meta?.programId ?? null,
+    programHash: spec.programHash ?? meta?.programHash ?? null,
+    startedAt: spec.startedAt ?? meta?.startedAt ?? nowIso(),
+    workshopRoot: spec.workshopRoot ?? meta?.workshopRoot ?? null,
+    runTimeoutMs: Number(spec.runTimeoutMs ?? meta?.runTimeoutMs) || 0,
+    resumedFrom: spec.resumedFrom ?? meta?.resumedFrom ?? null,
+    steps: Array.isArray(spec.steps) ? spec.steps : (Array.isArray(meta?.steps) ? meta.steps : null),
+  };
+  if (!info.steps || !program || !Array.isArray(program.steps)) {
+    const summary = {
+      runId: info.runId,
+      ...(info.programId ? { programId: info.programId } : {}),
+      status: 'failed',
+      crash: 'WORKER_SPEC_MISSING',
+      startedAt: info.startedAt,
+      endedAt: nowIso(),
+      steps: [],
+    };
+    await writeFileAtomic(path.join(logsDir, 'summary.json'), JSON.stringify(summary, null, 2));
+    return summary;
+  }
+
+  const config = spec.config ?? loadConfig();
+  const record = {
+    runId: info.runId,
+    programId: info.programId,
+    programHash: info.programHash,
+    workshopRoot: info.workshopRoot,
+    resumedFrom: info.resumedFrom,
+    dir: runDir,
+    inputDir: path.join(runDir, 'input'),
+    stagingDir: path.join(runDir, 'staging'),
+    outputDir: path.join(dataRoot(), 'output', info.runId),
+    logsDir,
+    status: 'pending',
+    startedAt: info.startedAt,
+    endedAt: null,
+    timedOut: false,
+    runTimeoutMs: info.runTimeoutMs,
+    config,
+    model: typeof config?.llm?.model === 'string' ? config.llm.model : null,
+    readRoots: Array.isArray(spec.readRoots) ? spec.readRoots : [],
+    stepTimeoutDefault: Number(spec.stepTimeoutDefault) || 0,
+    steps: info.steps.map((step) => ({ id: step.id, capability: step.capability, status: 'pending' })),
+    controller: new AbortController(),
+    events: new EventLog(path.join(logsDir, 'events.jsonl')),
+    pid: process.pid,
+  };
+  runs.set(runKeyOf(info.runId), record);
+
+  const onSignal = () => record.controller.abort();
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
+  let timerId;
+  if (record.runTimeoutMs > 0) {
+    timerId = setTimeout(() => {
+      record.timedOut = true;
+      record.controller.abort();
+    }, record.runTimeoutMs);
+    timerId.unref?.();
+  }
+  try {
+    return await execute(record, program, input, {
+      stepTimeoutMs: Number.isFinite(spec.stepTimeoutMs) ? spec.stepTimeoutMs : undefined,
+      inherited: Array.isArray(spec.inherited) ? spec.inherited : [],
+    });
+  } finally {
+    clearTimeout(timerId);
+    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGINT', onSignal);
+  }
 }

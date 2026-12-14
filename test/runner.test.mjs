@@ -119,7 +119,8 @@ test('write-file 往 staging 外的绝对路径写 → PATH_OUTSIDE_STAGING，�
 });
 
 // 4
-test('write-file 用 .. 加反斜杠越界 → PATH_OUTSIDE_STAGING，且文件没被创建', async () => {
+// 反斜杠只在这两个平台上算分隔符；Linux 上它是合法文件名字符，这条不能按「越界」断言。
+test('write-file 用 .. 加反斜杠越界 → PATH_OUTSIDE_STAGING，且文件没被创建', { skip: process.platform !== 'win32' && '反斜杠分隔符只在 Windows 上成立' }, async () => {
   const staging = await scratch('ws-staging-');
   const name = `travelled-${Date.now()}.txt`;
   // 三级的上级目录 + 混用分隔符
@@ -179,7 +180,10 @@ test('正常路径（相对、绝对、带子目录）仍然写得进去', async
   const absolute = await writeFileContract.run({ path: path.join(staging, 'abs.txt'), base64: b64('abs') }, { stagingDir: staging, runDir: staging });
   assert.equal(await fs.readFile(absolute.path, 'utf8'), 'abs');
 
-  // 大小写不一致的盘符/目录也要认（Windows 不区分大小写）
+});
+
+test('大小写不一致的路径也认（Windows 不区分大小写）', { skip: process.platform !== 'win32' && '大小写不敏感只在 Windows 上成立' }, async () => {
+  const staging = await scratch('ws-staging-');
   const shouty = await writeFileContract.run(
     { path: path.join(staging, 'case.txt').toUpperCase(), base64: b64('c') },
     { stagingDir: staging, runDir: staging },

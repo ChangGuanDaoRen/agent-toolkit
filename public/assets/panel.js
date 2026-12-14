@@ -559,7 +559,7 @@ function renderHead() {
   if (!head) return;
   head.innerHTML = '';
   const titles = el('div', 'titles');
-  const back = el('button', 'crumb back', '← 车间控制台');
+  const back = el('button', 'crumb back', '← 工作区控制台');
   back.onclick = () => go('/');
   const wsName = overview?.workshop?.name ?? wsId;
   const crumbWs = el('span', 'crumb', wsName);
@@ -1568,7 +1568,7 @@ async function refresh({ forceScroll = false, hard = false } = {}) {
       overview = null;
       programDetail = null;
       showPage(false);
-      document.title = '车间控制台 · my-workshop';
+      document.title = '工作区控制台 · my-workshop';
       renderStats();
       renderCards();
       renderFeed();
