@@ -1282,7 +1282,7 @@ async function synthesizeSummary(runId, dir, meta, status) {
   });
 
   const startedAt = meta?.startedAt ?? events[0]?.at ?? nowIso();
-  return {
+  const summary = {
     runId,
     programId: meta?.programId,
     programHash: meta?.programHash,
@@ -1292,6 +1292,19 @@ async function synthesizeSummary(runId, dir, meta, status) {
     reason: status === 'cancelled' ? 'cancel-requested' : 'process-gone',
     steps,
   };
+  // 进程没了是一种可能，但「为什么没的」决定了下一步能干什么。
+  // 取消标记 → 用户自己停的；没有取消标记 → worker 自己死了（崩溃 / 被外部结束 / 宿主被清场），
+  // 后者要把「跑到第几步」写清楚，不然只剩一句 abandoned 查不下去。
+  if (status !== 'cancelled') {
+    summary.crash = 'WORKER_PROCESS_GONE';
+    const lastEvent = events.at(-1);
+    if (lastEvent?.stepId) {
+      summary.crashDetail = `最后一条事件：步骤 ${lastEvent.stepId} 的 ${lastEvent.status}`
+        + (lastEvent.index !== undefined ? `（map 第 ${lastEvent.index} 个元素）` : '')
+        + (lastEvent.error ? `，错误 ${lastEvent.error}` : '');
+    }
+  }
+  return summary;
 }
 
 /**

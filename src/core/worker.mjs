@@ -43,6 +43,15 @@ async function writeCrashSummary(message) {
 }
 
 try {
+  // 未捕获的异步异常与未处理的 Promise 拒绝：以前这些直接把进程带走，summary 一字不写，
+  // 调用方只能等到 recoverRuns 补一份 abandoned，看不到「怎么死的」。
+  // 先写一份带原因的 crash 摘要，再让进程按非零码退出。
+  process.on('uncaughtException', (error) => {
+    writeCrashSummary(`WORKER_UNCAUGHT:${error?.message ?? error}`).finally(() => process.exit(1));
+  });
+  process.on('unhandledRejection', (reason) => {
+    writeCrashSummary(`WORKER_UNHANDLED:${reason?.message ?? reason}`).finally(() => process.exit(1));
+  });
   // service.mjs 装载时会注册全部内置工人与动作（并 markStandard），
   // runner 的能力查找依赖这一层，必须先于执行导入。
   await import('./service.mjs');

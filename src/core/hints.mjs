@@ -39,6 +39,11 @@ export const ERROR_HINTS = {
   TIMEOUT: '这一步超时；单步可覆盖 timeoutMs，或把它拆小',
   RUN_TIMEOUT: '整次运行超时；先看卡在哪一步，把它拆小或单独跑',
   STEP_ABORTED: '这一步被取消；要接着跑就用 resume，别从第一步重来',
+  // 独立 worker 的死因：进程没了不等于任务写完，要给下一步指路
+  WORKER_PROCESS_GONE: '执行这一步的 worker 进程没了（崩溃 / 被外部结束 / 内存不足）；看 summary.crashDetail 定位最后一步，拆小或重跑',
+  WORKER_SPEC_MISSING: 'worker 读不回程序或步骤名册；看 crash 前缀后的具体原因，通常是程序里有无法序列化的输入',
+  WORKER_UNCAUGHT: 'worker 抛了未捕获的异常；这是执行器问题，把 crash 原文带回去',
+  WORKER_UNHANDLED: 'worker 有未处理的 Promise 拒绝；把 crash 原文带回去',
 
   // 文本与数据动作
   NOT_UTF8: '字节不是合法 UTF-8；先 decode-text 或换文件',
