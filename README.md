@@ -81,7 +81,7 @@ data/output/<runId>/  成品区
 ## 函数（工人）与内置动作
 
 **函数（要模型，委员挑）**：`extract` / `draft` / `draw` / `animate` / `judge` 五个。
-**内置动作（不调模型，执行器的语法）**：其余九个。动作不占工人名额，但工序里照样要写——没有它们，模型步骤之间无法交接。
+**内置动作（不调模型，执行器的语法）**：其余全部。动作不占工人名额，但工序里照样要写——没有它们，模型步骤之间无法交接。
 
 一个能力只有在工序里有消费者才算资产。当前完整链条（没有死端）：
 
@@ -103,6 +103,18 @@ read-file --base64--> decode-text --text--> extract --text--> encode-text --base
 | `fill-template` | transform | pure | 把值填进 `{{名字}}` 模板，缺值直接报错；数组按行拼接，对象按 JSON | `draft`（materials 组装） |
 | `strip-fence` | transform | pure | 剥掉代码块围栏，按标记截出指定段；处理「生」产出的原样文本 | `encode-text` / `verify-data` |
 | `split-lines` | transform | pure | 文本 → 条目数组（去空行、去项目符号） | `extract` 之后的筛选 / `draft` 的 materials |
+| `list-dir` | observe | fs | 在工作区内发现文件：`depth`、`types`、`match`（通配/子串）、`limit`+`offset` 分页；返回相对路径/类型/大小/修改时间；默认跳过 `.my-workshop`、`node_modules`、`.git`；越界一律拒 | `extract-document` / `read-file`（发现后按路径读） |
+| `extract-document` | observe | fs | PDF / DOCX / XLSX → 结构化文本。DOCX 给标题层级、段落、表格；XLSX 每张表单独一节、识别表头、给合并单元格；PDF 按页给文本。扫描件报 `scanned=true`、`extractable=false`，不伪装成功 | `draft` / `verify-data` / `judge` |
+| `append-file` | produce | fs | 往本次运行 staging 追加（不覆盖）；`text` 与 `base64` 二选一；`newline` 可选；同路径进程内串行；返回前后字节数与整文件 sha256 | JSONL / 日志 / 逐步累积 |
+| `diff-text` | transform | pure | 两段文本的统一 diff：增/删/改行数、逐行带行号、`maxLines` 截断标识；`normalizeNewlines` 才把 CRLF 与 LF 当相同 | 改完文档或配置后的机械自查 |
+| `json-get` | transform | pure | 按 JSON Pointer（`/a/b/0`）或点路径（`a.b.0`）取字段 | 读结构化上游输出 |
+| `json-set` | transform | pure | 按同样路径 `set` / `create` / `delete`，操作类型必须显式；不执行任何表达式 | 改配置 / 拼结构化请求 |
+| `csv-parse` | transform | pure | 真 CSV 解析：引号转义、字段内逗号与换行、BOM、空值；列数不一致如实报 `raggedRows` | `array-transform` / `draft` |
+| `csv-build` | transform | pure | 二维数组或对象数组 → CSV，需要时加引号；`bom` 选项对 Excel 友好 | `write-file` / `append-file` |
+| `array-transform` | transform | pure | 过滤（eq/ne/gt/gte/lt/lte/contains/startsWith/endsWith/in/exists/empty，支持 all/any）、排序（稳定、数字按数值）、去重、`select` 投影、`limit` | `draft` / `csv-build` |
+| `move-path` | organize | fs | 工作区内移动文件/目录；越界、指向 `.my-workshop`、搬进自己子目录都拒；同名默认改名 `-v2`，可 `onConflict=fail/overwrite`（覆盖前备份） | 产物整理 |
+| `delete-path` | organize | fs | 默认进 `.my-workshop/trash/<runId>/` 并写清单（原路径、时间、哈希、来源运行）；目录要显式 `recursive`，支持 `dryRun` | 清理 + `restore-path` |
+| `restore-path` | organize | fs | 按 runId（或 trashPath）+ relativePath 从回收站搬回原位；原位置有东西时存成 `.restored` 不覆盖 | 撤销 `delete-path` |
 | `verify-data` | verify | pure | 拿已读进来的数据做机械校验（字节数 / 字符数 / sha256 / 包含 / 排除 / 等于 / 正则 / JSON 结构），不过就抛 `VERIFY_FAILED`；给 base64 也能验文本项 | 工序出口的验收步（前面接 read-file / decode-text） |
 | `judge` | verify | net | 按验收清单逐条判成品，可带 `reference`（参考材料）判「是否来自原文」；任一条不过抛 `JUDGE_REJECTED` | 工序出口的语义验收步（字数/包含这类机械项交给 verify-data） |
 
@@ -112,6 +124,37 @@ read-file --base64--> decode-text --text--> extract --text--> encode-text --base
 也不注册「万能」能力（`run-command` 这种 shell 口子）：一个能执行任意命令的工人
 会让其余工人全变成摆设，工序也就没有合同可验了。要施工就按动作命名，
 一个动作一个能力（例如「替换文本」「应用补丁」「跑这组测试」），各自带输入输出合同。
+
+### 为什么不提供 run-check（受限测试执行）
+
+需求是「对生成的代码跑 npm test / 静态检查」。评估结论：**当前不具备可靠隔离，暂不实现**。
+理由是硬的，不是保守：
+
+1. 命令白名单挡不住任意执行。`npm test` 跑的是 `package.json` 里的 `scripts`，那是项目里可改的文本；
+   `npm run ui:check` 同理；任何静态检查器都会读项目目录里的配置文件。换言之「命令由工作区配置提供」
+   在语义上就等于「执行工作区里写什么就跑什么」。
+2. 没有可依赖的进程隔离。本机是单用户 Windows，没有容器、没有沙箱、没有 Job Object 级别的限制；
+   子进程能读环境变量（含密钥）、能联网、能写工作区外的任何用户可写目录。
+   「限制环境变量」只能挡住我们自己传过去的变量，挡不住它去读 `~/.npmrc`、`%APPDATA%` 里的凭据。
+3. 进程树取消与超时可以做（`taskkill /T`、AbortSignal、stdout/stderr 落盘），但这只解决「跑多久」，
+   不解决「跑什么」。把它做成一个「受限」接口，会让调用方误以为它受控——那比没有更危险。
+
+如果将来要加，前提得先满足其中一条：有可用的 OS 级隔离（独立用户 + 只读挂载 + 断网），
+或者把被检查的对象限制成「我们自己生成的单文件、由固定解释器执行、带固定超时与内存上限」。
+在此之前，需要测试的场合请把测试步骤写在工序外，或由用户在本机确认后手动执行；
+工序本身只做「产出代码 + 机械验收（`verify-data` / `diff-text`）」。
+
+### judge → revise → judge 的有界编排
+
+语义验收不过时想要「改一版再判」，目前**不做成 runner 语法**（不引入条件分支或 repeat 循环）。
+理由：条件分支与循环一旦进了执行器，最大次数、状态可观察、取消中途都要同时做到，否则就是一个
+能无限循环的黑箱。现在的做法是显式两步，调用方自己控制次数：
+
+1. 跑「产出 + judge」拿到 `JUDGE_REJECTED`（错误里带哪几条不过、为什么）；
+2. 用 `resume` 从失败步续跑一版新参数（`resume` 只重跑失败步及之后的步，前面已成功的继承）；
+3. 再判一次。要不要再来一轮由调用方决定——Agent 能在 `inspect` 里看到每轮状态，也能随时 `cancel`。
+
+这样「重试几次」是调用方的显式决定，不是执行器暗地里转圈；每一轮都有独立的 run 记录可回看。
 
 ## 程序的引用规则
 
