@@ -22,6 +22,10 @@ import {
   markStandard,
 } from './registry.mjs';
 import { contract as readFileContract } from '../capabilities/read-file.mjs';
+import { contract as listDirContract } from '../capabilities/list-dir.mjs';
+import { contract as appendFileContract } from '../capabilities/append-file.mjs';
+import { contract as diffTextContract } from '../capabilities/diff-text.mjs';
+import { contract as extractDocumentContract } from '../capabilities/extract-document.mjs';
 import { contract as writeFileContract } from '../capabilities/write-file.mjs';
 import { contract as decodeTextContract } from '../capabilities/decode-text.mjs';
 import { contract as encodeTextContract } from '../capabilities/encode-text.mjs';
@@ -56,6 +60,10 @@ registerCapability(judgeContract.id, judgeContract);
 // 内置动作：执行器的语法（读写、编解码、拼模板、切行、剥壳、结构校验）。
 // 它们不进工人表，但仍要守边界、可被工序引用——没有它们，模型步骤之间无法交接。
 registerBuiltin(readFileContract.id, readFileContract);
+registerBuiltin(listDirContract.id, listDirContract);
+registerBuiltin(appendFileContract.id, appendFileContract);
+registerBuiltin(diffTextContract.id, diffTextContract);
+registerBuiltin(extractDocumentContract.id, extractDocumentContract);
 registerBuiltin(writeFileContract.id, writeFileContract);
 registerBuiltin(decodeTextContract.id, decodeTextContract);
 registerBuiltin(encodeTextContract.id, encodeTextContract);

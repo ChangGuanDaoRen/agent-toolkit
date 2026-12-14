@@ -247,11 +247,29 @@ class EventLog {
 }
 
 // 取 a.b.c
+// 路径取值：a.b.c 的点路径 + items[0] 的数组下标。
+// 为什么要下标：list-dir / split-lines 的输出是列表，工序要「取第一条」就得能写 items[0]。path；
+// 以前没有这个语法，委员只能多跑一步数组加工，或者干脆取不到。
 function pick(source, dotted) {
   let cursor = source;
-  for (const key of dotted.split('.')) {
+  for (const segment of dotted.split('.')) {
     if (cursor === null || cursor === undefined) return undefined;
-    cursor = cursor[key];
+    // 一段里可能有多个下标：items[0][1]
+    const match = /^([^\[\]]*)((?:\[\d+\])*)$/.exec(segment);
+    if (!match) return undefined;
+    const [, key, brackets] = match;
+    if (key !== '') {
+      if (typeof cursor !== 'object') return undefined;
+      cursor = cursor[key];
+    }
+    if (brackets !== '') {
+      for (const indexText of brackets.match(/\[(\d+)\]/g) ?? []) {
+        const index = Number(indexText.slice(1, -1));
+        if (!Array.isArray(cursor)) return undefined;
+        if (index >= cursor.length) return undefined;
+        cursor = cursor[index];
+      }
+    }
   }
   return cursor;
 }
@@ -972,7 +990,8 @@ function validateReferences(program) {
           throw err;
         }
         const field = tail.slice('output.'.length);
-        const first = field.split('.')[0];
+        // 静态检查只看第一段字段名：items[0].path 的第一段是 items
+        const first = field.split('.')[0].replace(/\[[^\]]*\]/g, '');
         const upstream = known.get(stepId);
         if (upstream.fields && !upstream.fields.includes(first)) {
           const err = new Error(

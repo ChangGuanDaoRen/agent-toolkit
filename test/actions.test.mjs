@@ -33,7 +33,12 @@ test('slice-text：按行号切', async () => {
 });
 
 test('replace-text：唯一、不唯一、全替换', async () => {
-  assert.deepEqual(await replaceRun({ text: 'a-b', from: 'a', to: 'c' }), { text: 'c-b', count: 1, changed: true });
+  // 返回里多带 matchNewlines / newlineStyle：调用方要能看出实际用了哪种换行匹配
+  const plain = await replaceRun({ text: 'a-b', from: 'a', to: 'c' });
+  assert.equal(plain.text, 'c-b');
+  assert.equal(plain.count, 1);
+  assert.equal(plain.changed, true);
+  assert.equal(plain.matchNewlines, 'exact');
   await assert.rejects(() => replaceRun({ text: 'aa', from: 'a', to: 'b' }), /REPLACE_NOT_UNIQUE/);
   assert.equal((await replaceRun({ text: 'aa', from: 'a', to: 'b', all: true })).text, 'bb');
   assert.equal((await replaceRun({ text: 'x', from: 'z', to: 'y' })).changed, false);
