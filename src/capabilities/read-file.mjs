@@ -11,7 +11,7 @@ export async function run(input, ctx) {
 
   // 车间绑定后，read-file 只读车间本身（以及 MY_WORKSHOP_READ_ROOTS 指定的目录）；
   // 系统目录（Windows、Program Files）一律拒。
-  const DEFAULT_READ_ROOTS = [];
+  const DEFAULT_READ_ROOTS = ['C:/central', 'C:/tools', 'C:/my'];
   const workshop = ctx?.workshopDir;
   if (typeof workshop === 'string' && workshop !== '') {
     const realWorkshop = fsSync.realpathSync.native(workshop);
@@ -25,7 +25,7 @@ export async function run(input, ctx) {
       .filter(Boolean);
     const allowed = [realWorkshop, ...extraRoots].some((root) => isInside(resolved, root));
     if (!allowed) {
-      const err = new Error(`PATH_OUTSIDE_WORKSHOP:${target}（read-file 只能读车间；要放宽就设 MY_WORKSHOP_READ_ROOTS）`);
+      const err = new Error(`PATH_OUTSIDE_WORKSHOP:${target}（read-file 只能读车间与 C:/central、C:/tools、C:/my；要放宽就设 MY_WORKSHOP_READ_ROOTS）`);
       err.retryable = false;
       throw err;
     }

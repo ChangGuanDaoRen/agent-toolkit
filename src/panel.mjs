@@ -30,7 +30,7 @@ const workshopArg = argValue(process.argv.slice(2), '--workshop');
 // 或 `data/runs`（本工具自己那种），不手写清单。
 // 扫哪些根目录由 MY_WORKSHOP_SCAN_ROOTS 指定（分号或逗号分隔，可以给多个）；
 // 不给就只扫仓库自身与桌面，别人克隆下来不会去翻作者机器上的私人目录。
-const SCAN_ROOTS = (process.env.MY_WORKSHOP_SCAN_ROOTS ?? [PROJECT, path.join(os.homedir(), 'Desktop')].join(';'))
+const SCAN_ROOTS = (process.env.MY_WORKSHOP_SCAN_ROOTS ?? ['C:/central', 'C:/tools', 'C:/work', 'C:/Users/ChangGuanDaoRen/Desktop'].join(';'))
   .split(/[;,]/).map((item) => item.trim()).filter(Boolean)
   .map((item) => path.resolve(item));
 const SKIP_DIRS = new Set(['node_modules', '.git', 'temp']);

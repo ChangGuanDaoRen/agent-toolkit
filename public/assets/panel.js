@@ -1353,7 +1353,7 @@ function renderInputs(force = false) {
     headBox.append(warn);
     const area = el('textarea', 'json-editor');
     area.value = draft.json;
-    area.placeholder = '{"from": "C:/agent/x.txt", "to": "out.txt"}';
+    area.placeholder = '{"from": "C:/central/x.txt", "to": "out.txt"}';
     area.spellcheck = false;
     area.oninput = () => { draft.json = area.value; };
     area.onkeydown = (event) => {
