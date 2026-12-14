@@ -10,8 +10,8 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { describeInputs } from './core/program-inputs.mjs';
-import crypto from 'node:crypto';
 import { isInside } from './core/paths.mjs';
+import { assignIds, slugOf, WorkshopIdConflict } from './core/workshop-identity.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = path.dirname(HERE);
@@ -34,14 +34,6 @@ const SCAN_ROOTS = (process.env.MY_WORKSHOP_SCAN_ROOTS ?? [PROJECT, path.join(os
   .split(/[;,]/).map((item) => item.trim()).filter(Boolean)
   .map((item) => path.resolve(item));
 const SKIP_DIRS = new Set(['node_modules', '.git', 'temp']);
-// 往下扫几层：默认三层足够覆盖「桌面/项目/子项目」，又不会去翻整块盘。
-const SCAN_DEPTH = Number(process.env.MY_WORKSHOP_SCAN_DEPTH) >= 0
-  ? Number(process.env.MY_WORKSHOP_SCAN_DEPTH)
-  : 3;
-
-function slugOf(dir) {
-  return path.basename(dir).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-|-$/g, '') || 'workshop';
-}
 
 /** 真实路径（大小写归一由平台决定）：同一目录用不同写法指过来时算同一个车间。 */
 function pathKeyOf(dir) {
@@ -49,11 +41,10 @@ function pathKeyOf(dir) {
   try { real = fs.realpathSync.native(dir); } catch { /* 目录可能刚好被删 */ }
   return process.platform === 'win32' ? real.toLowerCase() : real;
 }
-
-/** 路径身份后缀：basename 相同时用来区分两个不同路径的车间（稳定、与扫描顺序无关）。 */
-function pathTagOf(dir) {
-  return crypto.createHash('sha256').update(pathKeyOf(dir)).digest('hex').slice(0, 4);
-}
+// 往下扫几层：默认三层足够覆盖「桌面/项目/子项目」，又不会去翻整块盘。
+const SCAN_DEPTH = Number(process.env.MY_WORKSHOP_SCAN_DEPTH) >= 0
+  ? Number(process.env.MY_WORKSHOP_SCAN_DEPTH)
+  : 3;
 
 function dataRootOf(dir) {
   const own = path.join(dir, '.my-workshop');
@@ -117,34 +108,6 @@ function readCustomList() {
   });
 }
 
-/**
- * 给每条车间分配稳定 id：
- *   - basename 在本次结果里唯一 → 就用 slug（URL 好看）；
- *   - 有重名（不同路径同 basename）→ 全部加 `-<路径哈希4位>`，两个都能访问、互不覆盖；
- *   - workshops.json 里显式写了 id 就尊重它。
- * 同时记下「裸 slug → id」的别名：只有一个候选时，旧链接仍然打得开。
- */
-function assignIds(entries) {
-  const bySlug = new Map();
-  for (const entry of entries) {
-    const slug = slugOf(entry.path);
-    bySlug.set(slug, (bySlug.get(slug) ?? 0) + 1);
-  }
-  const alias = new Map();
-  for (const entry of entries) {
-    const slug = slugOf(entry.path);
-    entry.id = entry.explicitId ?? (bySlug.get(slug) > 1 ? `${slug}-${pathTagOf(entry.path)}` : slug);
-    const previous = alias.get(slug);
-    if (previous !== undefined && previous !== entry.id) {
-      alias.set(slug, '');
-      ambiguousSlugs.add(slug); // 有歧义：裸 slug 不猜，必须用带后缀的 id
-    } else if (!ambiguousSlugs.has(slug)) {
-      alias.set(slug, entry.id);
-    }
-  }
-  return alias;
-}
-
 const scanInfo = { roots: SCAN_ROOTS, depth: SCAN_DEPTH, source: workshopArg !== '' ? 'single' : 'auto' };
 const workshops = [];
 const byId = new Map();
@@ -153,8 +116,11 @@ const ambiguousSlugs = new Set();
 
 /**
  * （重新）构建车间清单。启动时调一次；面板刷新按钮也调它——这样运行期间新建的车间能被发现。
- * 不重启进程：只换 workshops / byId / idAlias 这三样，SSE、静态文件、正在跑的 run 都不受影响。
- * 已加载的工序表按路径继承下来，免得每次刷新都把几十个程序文件重读一遍。
+ * 不重启进程：只换 workshops / byId / idAlias / ambiguousSlugs 这几样，SSE、静态文件、
+ * 正在跑的 run 都不受影响。已加载的工序表按路径继承下来，免得每次刷新都把几十个程序文件重读一遍。
+ *
+ * id 计算是「先算完整份、再一次性替换」：中途发现冲突（显式 id 重复、哈希撞车）
+ * 就抛 WorkshopIdConflict，现有车间列表保持原样，面板不会因为一次坏配置变成空页。
  */
 function rebuildWorkshops() {
   const previous = new Map(workshops.map((ws) => [pathKeyOf(ws.path), ws]));
@@ -170,8 +136,9 @@ function rebuildWorkshops() {
     if (custom) { entries = custom; scanInfo.source = 'custom'; }
     else { entries = discoverWorkshops(); scanInfo.source = 'auto'; }
   }
-  const alias = assignIds(entries);
-  const next = entries.map((entry) => {
+
+  const assigned = assignIds(entries);
+  const next = assigned.entries.map((entry) => {
     const old = previous.get(pathKeyOf(entry.path));
     return {
       ...entry,
@@ -184,18 +151,22 @@ function rebuildWorkshops() {
   const added = next.filter((entry) => !before.has(pathKeyOf(entry.path)));
   const removed = [...previous.values()].filter((ws) => !after.has(pathKeyOf(ws.path)));
 
+  // 到这一步才动状态：前面任何异常都不会让面板处在「半个车间列表」的状态。
   workshops.length = 0;
   workshops.push(...next);
   byId.clear();
   for (const ws of workshops) byId.set(ws.id, ws);
   idAlias.clear();
-  for (const [slug, id] of alias) if (id !== '') idAlias.set(slug, id);
+  for (const [slug, id] of assigned.alias) idAlias.set(slug, id);
+  ambiguousSlugs.clear();
+  for (const slug of assigned.ambiguous) ambiguousSlugs.add(slug);
 
   return {
     total: workshops.length,
     added: added.map((entry) => ({ id: entry.id, name: entry.name, path: entry.path })),
     removed: removed.map((entry) => ({ id: entry.id, name: entry.name, path: entry.path })),
     roots: SCAN_ROOTS,
+    depth: SCAN_DEPTH,
     source: scanInfo.source,
     single: workshopArg !== '',
   };
@@ -208,7 +179,15 @@ function resolveWorkshopId(id) {
   return aliased ? aliased : id;
 }
 
-rebuildWorkshops();
+try {
+  rebuildWorkshops();
+} catch (error) {
+  console.error(`[panel] 车间清单构建失败：${error?.message ?? error}`);
+  if (error?.code === 'WORKSHOP_ID_CONFLICT' && Array.isArray(error.paths)) {
+    for (const item of error.paths) console.error(`  冲突路径：${item}`);
+  }
+  process.exit(1);
+}
 if (!workshops.length) {
   console.error(`没有可用的车间（目录里要有 programs/ 或 data/runs）。当前扫描根：${SCAN_ROOTS.join('、')}`);
   console.error('要扩大范围：设 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根目录），或在项目根写 workshops.json 列清单。');
@@ -510,7 +489,21 @@ async function handleApi(req, url, res) {
     const rescan = recover || url.searchParams.get('rescan') === '1';
     // 刷新＝重新发现车间 + 恢复遗留运行。以前只做后者，所以面板运行期间新建的车间永远不出现，
     // 界面却写着「重新扫一遍目录」。
-    const scan = rescan ? rebuildWorkshops() : { total: workshops.length, added: [], removed: [], roots: SCAN_ROOTS, source: scanInfo.source, single: workshopArg !== '' };
+    let scan;
+    try {
+      scan = rescan
+        ? rebuildWorkshops()
+        : {
+          total: workshops.length, added: [], removed: [], roots: SCAN_ROOTS, depth: SCAN_DEPTH,
+          source: scanInfo.source, single: workshopArg !== '',
+        };
+    } catch (error) {
+      // 重扫时 id 冲突（workshops.json 写重了、哈希撞车）：保留现有车间列表，把原因报给前端。
+      // 不能让它变成 500 白屏——面板还在正常跑，只是这一次扫描没通过。
+      const status = error?.code === 'WORKSHOP_ID_CONFLICT' ? 409 : 500;
+      sendJson(res, { error: `重新扫描失败：${error?.message ?? error}`, paths: error?.paths ?? [], scan: { total: workshops.length, added: [], removed: [], roots: SCAN_ROOTS, depth: SCAN_DEPTH, source: scanInfo.source, single: workshopArg !== '', failed: true } }, status);
+      return true;
+    }
     if (recover) {
       for (const ws of workshops) {
         await inWorkshop(ws.id, () => service.recoverRuns(), { reload: false }).catch(() => []);

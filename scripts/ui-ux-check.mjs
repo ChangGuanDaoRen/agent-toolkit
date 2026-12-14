@@ -95,6 +95,10 @@ try {
     return 'no cards';
   })()`);
   check(booted === 'ready', '控制台加载出车间卡片', String(booted));
+  // 扫描范围要如实显示：API 报的 depth 与页面上写的一致（默认 3，改环境变量也要跟着变）
+  const runtimeNote = await consolePage.evaluate(`document.querySelector('#runtime .note')?.textContent ?? ''`);
+  const apiScan = await getJson('/api/console');
+  check(runtimeNote.includes(`往下 ${apiScan.scan.depth} 层`), '页面显示真实扫描深度', `${runtimeNote} vs depth=${apiScan.scan.depth}`);
   const before = await consolePage.evaluate(`[...document.querySelectorAll('.member-card')].map((n) => n.dataset.ws)`);
   check(Array.isArray(before) && before.includes('alpha'), '启动时看到 alpha', JSON.stringify(before));
 

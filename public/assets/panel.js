@@ -1809,8 +1809,14 @@ async function refresh({ forceScroll = false, hard = false, announce = false } =
     await paintTranscript();
     if (forceScroll) scrollToBottom(true);
   } catch (error) {
-    const transcript = $('transcript');
-    if (transcript) transcript.innerHTML = `<div class="errbox">加载失败：${esc(error.message)}</div>`;
+    // 控制台刷新失败（例如 workshops.json 里 id 写重了）：保留现有列表，只把原因说出来，
+    // 不要把整页换成「加载失败」——面板本身还在正常跑。
+    if (!$('consolePage')?.hidden) {
+      toast(`刷新失败：${error.message}`);
+    } else {
+      const transcript = $('transcript');
+      if (transcript) transcript.innerHTML = `<div class="errbox">加载失败：${esc(error.message)}</div>`;
+    }
   } finally {
     painting = false;
   }
