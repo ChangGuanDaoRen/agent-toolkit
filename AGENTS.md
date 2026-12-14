@@ -18,14 +18,23 @@
 
 ## 不可破坏的运行时不变量
 
-1. boundary 是执行期真规则：`produce` 只能写 staging，`commit` 只能写 output 或车间；改能力必须同步 `policy`。
+1. boundary 是执行期真规则：`produce` 只能写 staging，`commit` 只能写 output 或车间，
+   `organize` 只能动车间内、且不许碰 `.my-workshop`；改能力必须同步 `policy`。
 2. 步骤 id 会进日志文件名：id 只能是字母/数字/下划线/中划线/点/汉字，1–64 字，不能含 `..` 或路径分隔符。
 3. run 身份是 `(数据根, runId)`：面板一个进程看多个车间，不能只用 runId 当键。
 4. 步骤成功就立刻把输出落盘（临时文件 + rename）；`summary.json` 同样原子写。`recoverRuns` 不碰本进程还在跑的 run。
 5. 取消是 run 级合作取消：写 `logs/cancel.json` 加 `AbortController`；**不按 pid 杀宿主进程**。取消请求（cancelling）与已取消（cancelled）是两回事。
-6. `map` 不许跑 `commit` 能力；每个元素走同一套重试规则；取消不记成 `MAP_FAILED`；用量要累计。
+6. `map` 不许跑 `commit` / `organize` 能力；每个元素走同一套重试规则；取消不记成 `MAP_FAILED`；用量要累计。
 7. 文件写边界按真实路径判断（junction / 符号链接展开后再比）。这是路径校验，不是操作系统沙箱，别声称沙箱。
 8. 对外只暴露程序级 MCP 工具（list / validate_program / run_program / run_inline / resume / status / inspect / result / cancel / recover），不要把每个能力都挂成工具。
+9. 每条 run 默认交给独立 detached worker 进程（`src/core/worker.mjs`）：父进程只写 spec、spawn、拿 runId，
+   自己不跑工序。程序或输入不能 JSON 序列化（getter / Proxy）时退回本进程跑，别让 worker 读残档。
+10. `inspect` / `wait` 里的 `steps[].output` 是摘要（数组变「[N 项]」、长文本截断），
+    顶层带 `outputDigest: true`；真值只能用 `result` 按步取。别把摘要当数据往下拼。
+11. 同一路径的写必须走 `src/core/file-lock.mjs`（进程内串行 + Windows 瞬时错误有界重试）；
+    不要在能力里各写一套。commit 优先改名/版本号，不默认覆盖。
+12. 新增能力必须在 `service.summaryOf` 能取到一句话说明（能力自带 `summary` 或登记进表），
+    否则 `list` 里就是空话，`test/list-discoverability.test.mjs` 会挂。
 
 ## 测试与报告
 

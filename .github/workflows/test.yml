@@ -17,3 +17,6 @@ jobs:
         with:
           node-version: '26'
       - run: npm test
+      # 界面冒烟要本机浏览器：Windows runner 自带 Edge，Ubuntu 不保证，因此只在 Windows 跑。
+      - if: runner.os == 'Windows'
+        run: npm run ui:check
