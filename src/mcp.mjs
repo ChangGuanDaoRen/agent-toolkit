@@ -220,13 +220,16 @@ const TOOLS = [
   },
   {
     name: 'cancel',
-    description: '请求取消一次运行。返回 cancelRequested=true 只表示请求已发出；确认是否真的停下要 inspect 看 status=cancelled。不会杀宿主进程。',
+    description: '请求取消一次运行。默认只写持久化取消标记、等它合作停下；返回 cancelRequested=true 只表示请求已发出。status=cancelling 表示还没停下，要确认到底停没停看 inspect 的 status=cancelled。kill=true 只结束「这一条 run 自己的 worker 进程树」，不会动共享的 MCP / 面板进程。',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['runId'],
       additionalProperties: false,
-      properties: { runId: { type: 'string' } },
+      properties: {
+        runId: { type: 'string' },
+        kill: { type: 'boolean', description: '默认 false。true 时若合作取消没等到，就结束这条 run 专属的 worker 进程树' },
+      },
     },
   },
   {
@@ -354,7 +357,7 @@ async function callTool(name, args = {}) {
   if (name === 'status') return service.listRuns(args.limit ?? 20);
   if (name === 'inspect') return withHints(await service.inspectRun(args.runId, { verbose: args.verbose === true }));
   if (name === 'result') return service.getResult(args.runId, typeof args.stepId === 'string' && args.stepId !== '' ? { stepId: args.stepId } : {});
-  if (name === 'cancel') return service.cancelRun(args.runId);
+  if (name === 'cancel') return service.cancelRun(args.runId, args.kill === true ? { kill: true } : {});
   if (name === 'recover') return { recovered: await service.recoverRuns() };
   throw new Error(`UNKNOWN_TOOL:${name}`);
 }

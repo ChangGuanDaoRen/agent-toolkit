@@ -485,6 +485,9 @@ async function buildSummary(record) {
     steps,
   };
   if (record.resumedFrom) summary.resumedFrom = record.resumedFrom;
+  // 取消的两种来源（本进程 abort / 别的进程写标记）在 summary 里都写 reason，
+  // 与 recoverRuns 现拼的摘要保持同一个读法。
+  if (record.reason) summary.reason = record.reason;
   // 失败/取消的运行可以续跑：让调用方一眼看到下一步能做什么，不用去读文档
   if (record.status === 'failed' || record.status === 'cancelled') summary.resumable = true;
 
@@ -578,6 +581,7 @@ async function execute(record, program, input, options) {
       // 跨进程取消：每一步开始前看一次取消标记，别人写下的也能看见
       if (!signal.aborted && (await cancelRequested(record.dir))) {
         controller.abort();
+        record.reason = 'cancel-requested';
       }
 
       // 已取消：这一步和后面所有步骤都跳过，不再执行业务逻辑
@@ -832,6 +836,9 @@ async function execute(record, program, input, options) {
         record.crash = `RUN_TIMEOUT:${record.runTimeoutMs}ms`;
       } else {
         record.status = signal.aborted ? 'cancelled' : 'succeeded';
+        // 取消要能事后分得清是「谁提的」：本进程 abort 还是别的进程写了取消标记。
+        // 跨进程合成的摘要也用 reason=cancel-requested，两边的读法一致。
+        if (record.status === 'cancelled') record.reason = 'cancel-requested';
       }
     }
   } catch (error) {
@@ -1605,27 +1612,44 @@ export async function cancelRun(runId, options = {}) {
   if (!meta) throw new Error(`UNKNOWN_RUN:${runId}`);
 
   await writeCancelFlag(dir);
-  // 每 run 一个独立进程（detached worker）：取消可以精确到这一条 run，不会连带别人的任务。
-  //   1. 先给合作取消的机会：写标记，等它自己在步骤边界停下（abort 会传给正在跑的能力）；
-  //   2. 等不到再结束这个 worker 进程树，最后按 cancel.json 补一份 cancelled 摘要。
+  // 取消分两类宿主，能不能强制结束全看这个：
+  //   - run 专属 worker（run.json 带 exec:'worker'）：那个 pid 只为这一条 run 存在，结束它不会牵连别的任务；
+  //   - 共享宿主（MCP 服务 / 面板 / CLI 进程）：同一个 pid 可能同时承载多条 run，
+  //     绝不能用杀进程代替取销——那会把别人的任务一起带走。这种情况只写标记，等它下一步自己停。
+  // 默认两者都先只用合作取销；结束 worker 进程树要显式 options.kill === true。
   const pid = Number(meta.pid);
+  const dedicatedWorker = meta.exec === 'worker';
   const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 3000;
   const alive = Number.isInteger(pid) && pid > 0 && isAlive(pid);
   const settled = await waitForTerminal(runId, alive ? Math.min(1500, waitMs) : 200);
   if (settled) return { runId, status: settled.status, cancelRequested: true, cancelled: settled.status === 'cancelled' };
-  if (alive && options.kill !== false) {
+  const forced = alive && dedicatedWorker && options.kill === true;
+  if (forced) {
     await killTree(pid);
     await waitForTerminal(runId, 1500);
+    await recoverRuns().catch(() => []);
+    const afterKill = await summaryFromDisk(runId).catch(() => null);
+    const killedStatus = afterKill?.status ?? 'cancelling';
+    return {
+      runId,
+      status: killedStatus,
+      cancelRequested: true,
+      cancelled: killedStatus === 'cancelled',
+      killed: true,
+      ...(killedStatus === 'cancelled' ? {} : { note: '已结束 worker 进程，摘要还没补完；用 inspect 看 status' }),
+    };
   }
-  await recoverRuns().catch(() => []);
-  const summary = await summaryFromDisk(runId).catch(() => null);
-  const status = summary?.status ?? 'cancelling';
+  // 没确认停下就是 cancelling，不能报 cancelled：任务此时确实还在跑（或者卡在接不住 signal 的能力里）。
+  const note = alive && dedicatedWorker
+    ? '取消请求已写入，worker 还没在步骤边界停下；用 inspect 看 status，仍不停可再发 cancel {kill:true} 结束这个 run 的 worker 进程树'
+    : '取消请求已写入，宿主进程还在跑（共享进程不杀）；用 inspect 看 status';
   return {
     runId,
-    status,
+    status: 'cancelling',
     cancelRequested: true,
-    cancelled: status === 'cancelled',
-    ...(status === 'cancelled' ? {} : { note: '取消请求已生效，任务还没完全停下；用 inspect 看 status' }),
+    cancelled: false,
+    ...(alive ? { hostAlive: true } : {}),
+    note,
   };
 }
 
@@ -1646,7 +1670,18 @@ function shouldDetach(programRef) {
   } catch {
     return false; // 程序本身不合格：交给本进程路径抛原始错误，错误信息不变
   }
-  return program.steps.every((step) => isStandardCapability(step.capability));
+  if (!program.steps.every((step) => isStandardCapability(step.capability))) return false;
+  // 能不能被 worker 完整读回去，是交给独立进程的前提。
+  // 为什么必须在这里查：父进程只把程序写进 program.json，worker 从盘上读回来再跑；
+  // 遇到 getter / Proxy 这类不可序列化的输入，序列化会抛错，worker 那头拿到的就是残档，
+  // 真实的失败点（哪一步、什么错）全部丢失，只剩一句「spec 缺失」。
+  // 这种程序只能在当前进程里跑，让错误在现场暴露（crash 语义归 summary.crash）。
+  try {
+    JSON.stringify({ id: program.id, manifest: program.manifest ?? {}, steps: program.steps });
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 /** 起一次运行：默认交给独立 worker 进程，本进程只拿 runId 与「等到它结束」的 promise。 */
@@ -1906,11 +1941,18 @@ export async function executeRunDir(runDir) {
     steps: Array.isArray(spec.steps) ? spec.steps : (Array.isArray(meta?.steps) ? meta.steps : null),
   };
   if (!info.steps || !program || !Array.isArray(program.steps)) {
+    // 为什么失败要写清楚：以前不管是 spec 没写成、program.json 归档不了，还是目录被删，
+    // 一律报 WORKER_SPEC_MISSING，调用方只能看到同一句话，查不出真因。
+    const why = !program
+      ? 'program.json 读不到'
+      : (program.unarchiveable === true
+        ? 'program.json 归档时不可序列化（steps 里有 getter / Proxy 之类）'
+        : (!info.steps ? 'spec.json 里没有步骤名册' : 'program.json 里没有 steps'));
     const summary = {
       runId: info.runId,
       ...(info.programId ? { programId: info.programId } : {}),
       status: 'failed',
-      crash: 'WORKER_SPEC_MISSING',
+      crash: `WORKER_SPEC_MISSING:${why}`,
       startedAt: info.startedAt,
       endedAt: nowIso(),
       steps: [],
