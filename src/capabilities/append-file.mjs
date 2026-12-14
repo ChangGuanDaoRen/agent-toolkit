@@ -13,17 +13,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
 
-// 同一路径的追加串行化：串行队列比随机覆盖更符合「追加」的预期。
-// 键用真实路径，避免 ./a.txt 与 a.txt 各排一队。
-const writeChains = new Map();
-
-function withLock(key, action) {
-  const previous = writeChains.get(key) ?? Promise.resolve();
-  const next = previous.then(action, action);
-  // 链上兜住错误，别让一次失败把后面的追加一起卡死
-  writeChains.set(key, next.catch(() => {}));
-  return next;
-}
+// 同一路径的追加串行化与 Windows 瞬时占用重试，统一走 core/file-lock：
+// 以前这里私有一份链，promote-file 又各写一套，两边的清理与重试策略迟早会漂。
+import { withFileLock } from '../core/file-lock.mjs';
 
 export async function run(input, ctx) {
   const raw = input?.path;
@@ -64,7 +56,7 @@ export async function run(input, ctx) {
   const addNewline = input?.newline !== false; // 默认补一个换行
   const ensureDir = input?.createDirs !== false; // 默认允许建父目录（仍在 staging 内）
 
-  return withLock(target, async () => {
+  return withFileLock(target, async () => {
     ctx?.signal?.throwIfAborted?.();
     // 父目录只在界内建：target 已经判过边界，mkdir 的每个祖先都落在 staging 里
     if (ensureDir) await fsp.mkdir(path.dirname(target), { recursive: true }).catch(() => {});

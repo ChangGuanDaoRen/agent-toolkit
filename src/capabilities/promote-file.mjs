@@ -6,6 +6,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
+import { withFileLock, renameWithRetry } from '../core/file-lock.mjs';
 
 export async function run(input, ctx) {
   const from = input?.path;
@@ -68,65 +69,70 @@ export async function run(input, ctx) {
 
   await fsp.mkdir(path.dirname(target), { recursive: true });
 
-  // 交付冲突：默认不覆盖。以前同名交付直接写，用户的工作区成果被默默盖掉。
-  //   version（默认）：换成 name-v2、name-v3……，原文件不动
-  //   fail：直接报 FILE_EXISTS，让调用方决定
-  //   overwrite：先备份旧文件（同目录 .bak-时间戳），再写
-  const conflict = typeof input?.overwrite === 'boolean' && input.overwrite === true
-    ? 'overwrite'
-    : (input?.onConflict === 'fail' ? 'fail' : (input?.onConflict === 'overwrite' ? 'overwrite' : 'version'));
-  const existing = await fsp.stat(target).catch(() => null);
-  let finalTarget = target;
-  let backup = null;
-  let renamed = false;
-  if (existing) {
-    if (conflict === 'fail') {
-      const err = new Error(`FILE_EXISTS:${target}（要替换就传 overwrite: true；要留旧文件就换成别的名字）`);
-      err.retryable = false;
-      throw err;
-    }
-    if (conflict === 'version') {
-      // 版本号必须排他占位：先 stat 再写会让两条并发交付同时选中同一个 -v2，互相覆盖。
-      // 用 open(candidate, 'wx') 原子创建当占位，抢不到就试下一个号。
-      const parsed = path.parse(target);
-      let reserved = null;
-      for (let version = 2; version <= 999; version += 1) {
-        const candidate = path.join(parsed.dir, `${parsed.name}-v${version}${parsed.ext}`);
-        const handle = await fsp.open(candidate, 'wx').catch(() => null);
-        if (!handle) continue;
-        await handle.close();
-        reserved = candidate;
-        break;
-      }
-      if (!reserved) {
-        const err = new Error(`FILE_EXISTS:${target}（同名版本已到 v999，请给一个明确的 to）`);
+  // 并发保护：同一条目标路径上的交付必须排队。
+  // 为什么：两条并发交付同一个名字时，Windows 上第二个 rename 会抛 EPERM（文件正被替换），
+  // 而且「先 stat 再决定版本号」会双双选中同一个 -v2。锁的键用目标真实路径，
+  // 不同目标互不阻塞。
+  return withFileLock(target, async () => {
+    // 交付冲突：默认不覆盖。以前同名交付直接写，用户的工作区成果被默默盖掉。
+    //   version（默认）：换成 name-v2、name-v3……，原文件不动
+    //   fail：直接报 FILE_EXISTS，让调用方决定
+    //   overwrite：先备份旧文件（同目录 .bak-时间戳），再写
+    const conflict = typeof input?.overwrite === 'boolean' && input.overwrite === true
+      ? 'overwrite'
+      : (input?.onConflict === 'fail' ? 'fail' : (input?.onConflict === 'overwrite' ? 'overwrite' : 'version'));
+    const existing = await fsp.stat(target).catch(() => null);
+    let finalTarget = target;
+    let backup = null;
+    let renamed = false;
+    if (existing) {
+      if (conflict === 'fail') {
+        const err = new Error(`FILE_EXISTS:${target}（要替换就传 overwrite: true；要留旧文件就换成别的名字）`);
         err.retryable = false;
         throw err;
       }
-      finalTarget = reserved;
-      renamed = true;
-    } else {
-      // 备份名要真正唯一：时间戳只到秒，两条同秒覆盖会撞同一个备份名，旧成果就被后一条盖掉了。
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const salt = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-      backup = path.join(path.dirname(target), `.${path.basename(target)}.bak-${stamp}-${salt}`);
-      await fsp.copyFile(target, backup, fs.constants.COPYFILE_EXCL);
+      if (conflict === 'version') {
+        // 版本号必须排他占位：先 stat 再写会让两条并发交付同时选中同一个 -v2，互相覆盖。
+        // 用 open(candidate, 'wx') 原子创建当占位，抢不到就试下一个号。
+        const parsed = path.parse(target);
+        let reserved = null;
+        for (let version = 2; version <= 999; version += 1) {
+          const candidate = path.join(parsed.dir, `${parsed.name}-v${version}${parsed.ext}`);
+          const handle = await fsp.open(candidate, 'wx').catch(() => null);
+          if (!handle) continue;
+          await handle.close();
+          reserved = candidate;
+          break;
+        }
+        if (!reserved) {
+          const err = new Error(`FILE_EXISTS:${target}（同名版本已到 v999，请给一个明确的 to）`);
+          err.retryable = false;
+          throw err;
+        }
+        finalTarget = reserved;
+        renamed = true;
+      } else {
+        // 备份名要真正唯一：时间戳只到秒，两条同秒覆盖会撞同一个备份名，旧成果就被后一条盖掉了。
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const salt = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+        backup = path.join(path.dirname(target), `.${path.basename(target)}.bak-${stamp}-${salt}`);
+        await fsp.copyFile(target, backup, fs.constants.COPYFILE_EXCL);
+      }
     }
-  }
 
-  // 最终写入：同目录临时文件 + rename。中途崩溃 / 取消时目标文件原样不动，
-  // 不会留下半截成品（Windows 的 rename 对已存在目标同样是替换语义）。
-  const temp = path.join(
-    path.dirname(finalTarget),
-    `.${path.basename(finalTarget)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
-  );
-  try {
-    await fsp.writeFile(temp, buf, { signal: ctx?.signal });
-    await fsp.rename(temp, finalTarget);
-  } catch (cause) {
-    await fsp.rm(temp, { force: true }).catch(() => {});
-    throw cause;
-  }
+    // 最终写入：同目录临时文件 + rename。中途崩溃 / 取消时目标文件原样不动，
+    // 不会留下半截成品（Windows 的 rename 对已存在目标同样是替换语义）。
+    const temp = path.join(
+      path.dirname(finalTarget),
+      `.${path.basename(finalTarget)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+    );
+    try {
+      await fsp.writeFile(temp, buf, { signal: ctx?.signal });
+      await renameWithRetry(temp, finalTarget);
+    } catch (cause) {
+      await fsp.rm(temp, { force: true }).catch(() => {});
+      throw cause;
+    }
 
   return {
     path: finalTarget,
@@ -136,6 +142,7 @@ export async function run(input, ctx) {
     ...(renamed ? { renamed: true, requestedPath: target } : {}),
     ...(backup ? { backup } : {}),
   };
+  });
 }
 
 export const contract = {
