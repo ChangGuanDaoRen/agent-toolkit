@@ -1479,7 +1479,13 @@ export async function waitRun(runId, options = {}) {
 function trimSummary(summary) {
   return {
     ...summary,
-    steps: summary.steps.map((step) => ({ ...step, output: summarizeOutput(step.output) })),
+    // digest=true 是给调用方的明示：steps[].output 只是摘要（数组变成「[N 项]」、长文本截断、
+    // 嵌套对象变成「{…}」），要真实输出必须用 result 按步取。以前没有这个标记，
+    // 「[3 项]」看着像数据却是个字符串，Agent 拿它去拼下游参数只会得到字面量。
+    outputDigest: true,
+    steps: summary.steps.map((step) => (step.output === undefined
+      ? step
+      : { ...step, output: summarizeOutput(step.output) })),
   };
 }
 
