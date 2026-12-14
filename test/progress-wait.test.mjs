@@ -111,3 +111,35 @@ test('wait：已完成的立刻回；超时如实报 timedOut 与当前状态；
   assert.equal(final.timedOut, false);
   assert.equal(final.summary.status, 'succeeded');
 });
+
+test('wait 的取消只结束等待，不取消任务；任务照常跑完', async () => {
+  const { runId, done } = await service.startRun({
+    id: 'pw-wait-abort',
+    steps: [{ id: 'slow', capability: 'pw-slow', input: {} }],
+  }, {});
+  const controller = new AbortController();
+  // 200ms 后中止「等待」，此时慢步（900ms）还没跑完
+  setTimeout(() => controller.abort(), 200);
+  const waited = await service.waitRun(runId, { timeoutMs: 30_000, signal: controller.signal });
+  assert.equal(waited.aborted, true, '中断等待要如实标 aborted');
+  assert.ok(waited.summary.status === 'running' || waited.summary.status === 'succeeded');
+  // 等待被中断 ≠ 任务被取消：它自己跑完，状态是 succeeded（不是 cancelled）
+  const summary = await done;
+  assert.equal(summary.status, 'succeeded');
+  const inspected = await service.inspectRun(runId);
+  assert.equal(inspected.state, 'succeeded');
+});
+
+test('wait 超时只报 timedOut，任务继续；再等一次能拿到完成', async () => {
+  const { runId, done } = await service.startRun({
+    id: 'pw-wait-timeout',
+    steps: [{ id: 'slow', capability: 'pw-slow', input: {} }],
+  }, {});
+  const first = await service.waitRun(runId, { timeoutMs: 150 });
+  assert.equal(first.timedOut, true);
+  assert.equal(first.summary.status, 'running');
+  const second = await service.waitRun(runId, { timeoutMs: 5000 });
+  assert.equal(second.timedOut, false);
+  assert.equal(second.summary.status, 'succeeded');
+  await done;
+});

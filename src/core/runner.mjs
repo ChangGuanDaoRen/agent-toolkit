@@ -524,6 +524,20 @@ async function buildSummary(record) {
   );
   if (usage.total_tokens > 0) summary.usage = usage;
 
+  // 真的用了哪些模型：每一步（含 map 元素）自己报了 model 才算。
+  // 为什么要有：summary.model 只是「配置里的默认模型」，一旦工序用了 role 或显式 model，
+  // 实际跑的可能完全不是它——只给默认值等于静默换模型。这里把实际用到的列出来，
+  // 与配置默认值放在一起，调用方一眼能对账。
+  const usedModels = new Set();
+  for (const step of record.steps) {
+    const reported = step.output?.model;
+    if (typeof reported === 'string' && reported !== '') usedModels.add(reported);
+  }
+  if (usedModels.size > 0) {
+    summary.models = [...usedModels];
+    if (record.model && !usedModels.has(record.model)) summary.modelIsDefaultOnly = true;
+  }
+
   // 执行器自己崩了也要把原因带上，别只写进内存
   if (record.crash !== undefined) summary.crash = record.crash;
   // 失败/取消时给一段可直接执行的回执：哪一步、什么错、可疑输入、一行续跑命令。
@@ -1438,10 +1452,14 @@ export async function waitRun(runId, options = {}) {
   const timeoutMs = Number.isFinite(asked) ? Math.max(0, Math.min(60_000, asked)) : 30_000;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const record = runs.get(runKeyOf(runId));
+  // 取消「这一次等待」不等于取消任务：AbortSignal 只结束等待本身，
+  // 底层 run 继续跑（要停任务得显式 cancelRun）。回执里 aborted=true 说明是这个原因提前返回。
+  const waitSignal = options.signal ?? null;
 
   const finish = async (timedOut) => ({
     waitedMs: Date.now() - startedMs,
     timedOut,
+    ...(waitSignal?.aborted ? { aborted: true } : {}),
     ...(await inspectRun(runId)),
   });
 
@@ -1449,7 +1467,19 @@ export async function waitRun(runId, options = {}) {
     if (record.summary || record.status !== 'running') return finish(false);
     if (timeoutMs === 0) return finish(true);
     if (record.done) {
-      await Promise.race([record.done.catch(() => {}), sleep(timeoutMs)]);
+      // 定时器必须能清掉：Promise.race 结束后那个 30 秒的 setTimeout 还挂在事件循环上，
+      // 会让进程（CLI / 测试 / worker）陪着空等到超时。以前每次 wait 都留一个这样的尾巴。
+      let timer = null;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      });
+      try {
+        await Promise.race([record.done.catch(() => {}), timeout, abortedPromise(waitSignal)]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (waitSignal?.aborted) return finish(false);
       return finish(!record.summary && record.status === 'running');
     }
     // 没有 done（理论上不会发生）时退化成读盘循环
@@ -1458,6 +1488,7 @@ export async function waitRun(runId, options = {}) {
   // 跨进程：读 summary.json，退避轮询；已结束就立刻回
   let delay = 120;
   for (;;) {
+    if (waitSignal?.aborted) return finish(false);
     const summary = await summaryFromDisk(runId).catch(() => null);
     if (summary && summary.status !== 'running') return finish(false);
     // 独立 worker 进程没了却没留下 summary：当场补一份（abandoned/cancelled），
@@ -1474,6 +1505,15 @@ export async function waitRun(runId, options = {}) {
     await sleep(Math.min(delay, left));
     delay = Math.min(1000, Math.round(delay * 1.5));
   }
+}
+
+/** 只用于「等待」的 abort：信号触发时 resolve，不影响被等待的任务。 */
+function abortedPromise(signal) {
+  if (!signal) return new Promise(() => {});
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    signal.addEventListener('abort', resolve, { once: true });
+  });
 }
 
 function trimSummary(summary) {

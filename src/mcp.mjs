@@ -142,7 +142,7 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         runId: { type: 'string' },
-        timeoutMs: { type: 'number', description: '最多等多久（毫秒），默认 30000，上限 60000；0 表示立刻回当前状态' },
+        timeoutMs: { type: 'number', description: '最多等多久（毫秒），默认 30000，上限 60000；0 表示立刻回当前状态。等超时或连接被中断都不影响底层任务继续跑' },
       },
     },
   },
