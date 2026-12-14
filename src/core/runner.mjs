@@ -1467,17 +1467,21 @@ export async function waitRun(runId, options = {}) {
     if (record.summary || record.status !== 'running') return finish(false);
     if (timeoutMs === 0) return finish(true);
     if (record.done) {
-      // 定时器必须能清掉：Promise.race 结束后那个 30 秒的 setTimeout 还挂在事件循环上，
-      // 会让进程（CLI / 测试 / worker）陪着空等到超时。以前每次 wait 都留一个这样的尾巴。
+      // 定时器与 abort 监听都必须能清掉：
+      //   - race 结束后那个 setTimeout 还挂在事件循环上，会让进程陪着空等到超时；
+      //   - abort 监听器以前只靠 { once: true }，任务先完成 / 先超时时它永远不触发，
+      //     同一个 signal 反复 wait 就会一直往上叠闭包（泄漏 + MaxListeners 警告）。
       let timer = null;
       const timeout = new Promise((resolve) => {
         timer = setTimeout(resolve, timeoutMs);
         timer.unref?.();
       });
+      const abortPromise = abortedPromise(waitSignal);
       try {
-        await Promise.race([record.done.catch(() => {}), timeout, abortedPromise(waitSignal)]);
+        await Promise.race([record.done.catch(() => {}), timeout, abortPromise.promise]);
       } finally {
         clearTimeout(timer);
+        abortPromise.dispose();
       }
       if (waitSignal?.aborted) return finish(false);
       return finish(!record.summary && record.status === 'running');
@@ -1508,12 +1512,26 @@ export async function waitRun(runId, options = {}) {
 }
 
 /** 只用于「等待」的 abort：信号触发时 resolve，不影响被等待的任务。 */
+/**
+ * 只用于「等待」的 abort：信号触发时 resolve，不影响被等待的任务。
+ * 返回 { promise, dispose }：dispose 必须在等待结束时调用（成功、超时、被取消都要调），
+ * 否则未触发的监听器会一直挂在 signal 上。
+ */
 function abortedPromise(signal) {
-  if (!signal) return new Promise(() => {});
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener('abort', resolve, { once: true });
+  if (!signal) return { promise: new Promise(() => {}), dispose: () => {} };
+  if (signal.aborted) return { promise: Promise.resolve(), dispose: () => {} };
+  let onAbort = null;
+  const promise = new Promise((resolve) => {
+    onAbort = () => resolve();
+    signal.addEventListener('abort', onAbort);
   });
+  return {
+    promise,
+    dispose: () => {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      onAbort = null;
+    },
+  };
 }
 
 function trimSummary(summary) {

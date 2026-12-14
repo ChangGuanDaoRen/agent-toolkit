@@ -5,17 +5,15 @@
 // 硬约束与 write-file 一致：只能写本次运行的 stagingDir，路径按真实路径判（junction / symlink 带不出去），
 // 越界一个字节都不写。另外两条它自己必须守：
 //   1. 不悄悄覆盖原内容——只往尾部加；
-//   2. 并发写同一文件要有明确策略：本进程内按文件串行（见下面的写锁），
-//      跨进程不做承诺：同一 run 只会有一个 worker 进程，跨 run 的 stagingDir 本来就不同。
+//   2. 并发写同一文件要有明确策略：同一台机器上，走跨进程锁（core/file-lock.mjs 的 withPathLock）串行；
+//      锁只在「本工程自己写的进程」之间有效——编辑器、别的程序不认这把锁，那种情况靠
+//      「追加是 O_APPEND 原子写 + 事后读回真实大小」兜住，并在回执里如实标出被外部改动过。
 import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
-
-// 同一路径的追加串行化与 Windows 瞬时占用重试，统一走 core/file-lock：
-// 以前这里私有一份链，promote-file 又各写一套，两边的清理与重试策略迟早会漂。
-import { withFileLock } from '../core/file-lock.mjs';
+import { withPathLock } from '../core/file-lock.mjs';
 
 export async function run(input, ctx) {
   const raw = input?.path;
@@ -56,19 +54,53 @@ export async function run(input, ctx) {
   const addNewline = input?.newline !== false; // 默认补一个换行
   const ensureDir = input?.createDirs !== false; // 默认允许建父目录（仍在 staging 内）
 
-  return withFileLock(target, async () => {
-    ctx?.signal?.throwIfAborted?.();
-    // 父目录只在界内建：target 已经判过边界，mkdir 的每个祖先都落在 staging 里
-    if (ensureDir) await fsp.mkdir(path.dirname(target), { recursive: true }).catch(() => {});
+  ctx?.signal?.throwIfAborted?.();
+  // 父目录只在界内建：target 已经判过边界，mkdir 的每个祖先都落在 staging 里。
+  // 必须放在取锁之前——锁文件就建在目标同目录，目录不存在就没法落锁。
+  // EEXIST 可以吞（别的步骤刚建过）；权限不足、磁盘满、不是目录这些必须如实报——
+  // 以前一律 catch 成空函数，结果后面 append 报一个不相干的 ENOENT，排错方向全错。
+  if (ensureDir) {
+    try {
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+    } catch (error) {
+      // EEXIST 只在「那个路径确实是目录」时才没问题（并发步骤刚建过）。
+      // 如果那是个文件、或者读不动，就必须报——否则后面会以 LOCK_FAILED:ENOENT
+      // 这种看不出原因的方式失败（实测就是这么暴露的）。
+      let isDir = false;
+      if (error?.code === 'EEXIST') {
+        isDir = await fsp.stat(path.dirname(target)).then((stat) => stat.isDirectory()).catch(() => false);
+      }
+      if (!isDir) {
+        const err = new Error(
+          `APPEND_MKDIR_FAILED:${path.dirname(target)}:${error?.code ?? 'mkdir'} ${error?.message ?? ''}`.trim(),
+        );
+        err.retryable = false;
+        err.code = error?.code;
+        throw err;
+      }
+    }
+  }
 
+  if (!ensureDir) {
+    const dirStat = await fsp.stat(path.dirname(target)).catch(() => null);
+    if (!dirStat) {
+      const err = new Error(`APPEND_DIR_MISSING:${path.dirname(target)}（createDirs=false，父目录不存在）`);
+      err.retryable = false;
+      throw err;
+    }
+  }
+
+  return withPathLock(target, async () => {
+    ctx?.signal?.throwIfAborted?.();
     let before = 0;
     try {
       before = (await fsp.stat(target)).size;
     } catch (cause) {
       // 只有「文件不存在」可以当新建；权限之类直接报
       if (cause?.code !== 'ENOENT') {
-        const err = new Error(`APPEND_FAILED:${raw}:${cause?.code ?? 'stat'}`);
+        const err = new Error(`APPEND_STAT_FAILED:${raw}:${cause?.code ?? 'stat'} ${cause?.message ?? ''}`.trim());
         err.retryable = false;
+        err.code = cause?.code;
         throw err;
       }
     }
@@ -94,17 +126,46 @@ export async function run(input, ctx) {
     }
 
     await fsp.appendFile(target, wrote, { signal: ctx?.signal });
-    const after = before + wrote.length;
-    // sha256 覆盖追加后的整文件，便于事后对账；大文件只算一次，代价可接受
-    const whole = await fsp.readFile(target, { signal: ctx?.signal });
+
+    // 真实大小：不能假定 before + wrote.length 就是磁盘上的字节数——别的程序可能同时改过这个文件。
+    // 这里以 stat 结果为准；与预期不一致时在回执里明确标出来（不静默）。
+    let actual = before + wrote.length;
+    try {
+      actual = (await fsp.stat(target)).size;
+    } catch {
+      // stat 读不到就退回预期值；下面读全文算 sha 时还会再暴露一次
+    }
+
+    // sha256 覆盖追加后的整文件，便于事后对账。
+    // 若读不回来（权限 / 盘错），不能说「追加失败」——字节已经写进去了；
+    // 也不能装作成功而没有 sha：单独报 APPEND_HASH_FAILED，并把已写入的字节数写进消息。
+    let whole;
+    try {
+      whole = await fsp.readFile(target, { signal: ctx?.signal });
+    } catch (cause) {
+      if (cause?.name === 'AbortError') throw cause;
+      const err = new Error(
+        `APPEND_HASH_FAILED:${raw}:${cause?.code ?? 'read'}（内容已追加 ${wrote.length} 字节，但整文件读不回来算不了 sha256：${cause?.message ?? ''}）`.trim(),
+      );
+      err.retryable = false;
+      err.code = cause?.code;
+      throw err;
+    }
+
     return {
       path: target,
       bytes: wrote.length,
       beforeBytes: before,
-      afterBytes: after,
+      afterBytes: actual,
       sha256: crypto.createHash('sha256').update(whole).digest('hex'),
       newline: addNewline,
+      ...(actual !== before + wrote.length
+        ? { concurrentWrite: true, expectedBytes: before + wrote.length }
+        : {}),
     };
+  }, {
+    owner: { runId: ctx?.runId, tool: 'append-file' },
+    ...(Number.isFinite(ctx?.lockTimeoutMs) ? { timeoutMs: ctx.lockTimeoutMs } : {}),
   });
 }
 
@@ -137,6 +198,8 @@ export const contract = {
       afterBytes: { type: 'number', minimum: 0 },
       sha256: { type: 'string' },
       newline: { type: 'boolean' },
+      concurrentWrite: { type: 'boolean', description: '写入期间文件被别的程序改过（afterBytes 与预期不一致）' },
+      expectedBytes: { type: 'number', minimum: 0 },
     },
   },
   run,

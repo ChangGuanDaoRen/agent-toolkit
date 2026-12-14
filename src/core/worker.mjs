@@ -11,6 +11,7 @@
 //   node src/core/worker.mjs <run 目录>
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const runDir = process.argv[2];
 if (!runDir) {
@@ -18,34 +19,66 @@ if (!runDir) {
   process.exit(2);
 }
 const absolute = path.resolve(runDir);
+const logsDir = path.join(absolute, 'logs');
+const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'abandoned']);
 
-// 起不来也要留个交代：没有 summary 的话，调用方只能等 recoverRuns 补 abandoned，
-// 拿不到「为什么没跑起来」。
-async function writeCrashSummary(message) {
-  const logsDir = path.join(absolute, 'logs');
-  const now = new Date().toISOString();
-  const summary = {
-    runId: path.basename(absolute),
-    status: 'failed',
-    crash: String(message ?? 'WORKER_BOOT_FAILED'),
-    startedAt: now,
-    endedAt: now,
-    steps: [],
-  };
+// crash 摘要只写一份：uncaughtException 与 unhandledRejection 可能前后脚触发，
+// 两个都去写就会互相覆盖（后写的盖掉先写的，真正的原因反而丢了）。
+let crashWritten = null;
+
+async function existingTerminalSummary() {
   try {
-    await fsp.mkdir(logsDir, { recursive: true });
-    const temp = path.join(logsDir, `.summary.${process.pid}.${Date.now()}.tmp`);
-    await fsp.writeFile(temp, JSON.stringify(summary, null, 2), 'utf8');
-    await fsp.rename(temp, path.join(logsDir, 'summary.json'));
+    const parsed = JSON.parse(await fsp.readFile(path.join(logsDir, 'summary.json'), 'utf8'));
+    return TERMINAL.has(parsed?.status) ? parsed : null;
   } catch {
-    // 连摘要都写不下去（盘满 / 目录被删）：只剩退出码，调用方按「进程没了、没摘要」补 abandoned
+    return null;
   }
+}
+
+async function writeCrashSummary(message) {
+  if (crashWritten) return crashWritten;
+  crashWritten = (async () => {
+    const now = new Date();
+    const summary = {
+      runId: path.basename(absolute),
+      status: 'failed',
+      crash: String(message ?? 'WORKER_BOOT_FAILED'),
+      startedAt: now.toISOString(),
+      endedAt: now.toISOString(),
+      steps: [],
+    };
+    let temp = null;
+    try {
+      await fsp.mkdir(logsDir, { recursive: true });
+      // 已经有一份正常收尾的摘要（跑完之后才崩的）就不要覆盖它：
+      // 那种情况下真正的结果比「进程崩了」更有价值，改写到单独文件里留证。
+      const existing = await existingTerminalSummary();
+      const target = existing
+        ? path.join(logsDir, `crash-${process.pid}-${now.getTime()}.json`)
+        : path.join(logsDir, 'summary.json');
+      temp = path.join(logsDir, `.summary.${process.pid}.${now.getTime()}.tmp`);
+      await fsp.writeFile(temp, JSON.stringify(summary, null, 2), 'utf8');
+      await fsp.rename(temp, target);
+      temp = null;
+    } catch (error) {
+      // 连摘要都写不下去（盘满 / 目录被删 / 只读）：只剩退出码与 stderr。
+      // 不声称「留下了原因」——这种属于不可恢复中断，调用方按「进程没了、没摘要」补 abandoned。
+      console.error(`[worker] 写 crash 摘要失败：${error?.code ?? ''} ${error?.message ?? error}`);
+    } finally {
+      // 不能留下认不出来的 .tmp：写失败 / rename 失败都要清掉自己那份
+      if (temp) await fsp.rm(temp, { force: true }).catch(() => {});
+    }
+    return summary;
+  })();
+  return crashWritten;
 }
 
 try {
   // 未捕获的异步异常与未处理的 Promise 拒绝：以前这些直接把进程带走，summary 一字不写，
   // 调用方只能等到 recoverRuns 补一份 abandoned，看不到「怎么死的」。
   // 先写一份带原因的 crash 摘要，再让进程按非零码退出。
+  // 注意：SIGKILL / 断电 / 宿主被整体清场时，这些处理器根本来不及跑——那种情况只能靠
+  // recoverRuns 补「进程没了」，不会有一份写着原因的 crash 摘要，这是能力边界，不假装能保证。
   process.on('uncaughtException', (error) => {
     writeCrashSummary(`WORKER_UNCAUGHT:${error?.message ?? error}`).finally(() => process.exit(1));
   });
@@ -57,7 +90,9 @@ try {
   await import('./service.mjs');
   // 测试或扩展用的附加能力模块（可选）：只影响这一个 worker 进程
   const extra = process.env.MY_WORKSHOP_CAPABILITIES_MODULE;
-  if (extra) await import(path.resolve(extra));
+  // Windows 上 import 绝对路径会报 ERR_UNSUPPORTED_ESM_URL_SCHEME（'c:' 不是支持的 scheme），
+  // 必须转成 file:// URL。以前这条路只在 POSIX 上能用，Windows 上等于「配了也不生效」。
+  if (extra) await import(pathToFileURL(path.resolve(extra)).href);
   const runner = await import('./runner.mjs');
   await runner.executeRunDir(absolute);
   process.exitCode = 0;
