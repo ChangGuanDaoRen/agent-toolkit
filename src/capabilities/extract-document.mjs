@@ -1,5 +1,5 @@
-// 文档抽取：把 PDF / DOCX / XLSX 变成结构化文本，供工序直接消费。
-// 为什么是内置动作而不是工人：它不调模型，纯机械；做成工人等于让模型去「读」，白花钱。
+// 文档抽取：把 PDF / DOCX / XLSX 变成结构化文本，供工作流直接消费。
+// 为什么是内置动作而不是能力：它不调模型，纯机械；做成能力等于让模型去「读」，白花钱。
 //
 // 支持的格式分阶段实现，未支持的一律明确报错，不假装成功：
 //   DOCX：标题、段落、表格（word/document.xml 里的段落样式与表格结构）
@@ -9,6 +9,7 @@
 //
 // 输出统一形状：sourcePath / sourceSha256 / format / extractorVersion / text / warnings / ...
 // 还有硬上限：文件大小、页数、表数、总输出量——大文档不能把调用方上下文撑满。
+import { getEnv } from '../core/env.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -33,7 +34,7 @@ function readRootsOf(ctx) {
   const workshop = typeof ctx?.workshopDir === 'string' && ctx.workshopDir !== '' ? ctx.workshopDir : null;
   const extra = Array.isArray(ctx?.readRoots)
     ? ctx.readRoots
-    : String(process.env.MY_WORKSHOP_READ_ROOTS ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+    : String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const roots = [];
   for (const item of [workshop, ...extra]) {
     if (!item) continue;
@@ -476,14 +477,14 @@ export async function run(input, ctx) {
   }
   const roots = readRootsOf(ctx);
   if (roots.length === 0) {
-    const err = new Error('EXTRACT_DOCUMENT_NO_WORKSHOP:没有车间根，读不到文档；先在工作区里跑，或设 MY_WORKSHOP_READ_ROOTS');
+    const err = new Error('EXTRACT_DOCUMENT_NO_WORKSHOP:没有工作区根，读不到文档；先在工作区里跑，或设 AGENT_TOOLKIT_READ_ROOTS');
     err.retryable = false;
     throw err;
   }
   const resolved = realResolve(rawPath, roots[0].real);
   const allowed = roots.some((item) => isInside(resolved, item.real));
   if (!allowed) {
-    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawPath}（只能读车间或 MY_WORKSHOP_READ_ROOTS 指定的目录）`);
+    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawPath}（只能读工作区或 AGENT_TOOLKIT_READ_ROOTS 指定的目录）`);
     err.retryable = false;
     throw err;
   }
@@ -553,7 +554,7 @@ export const contract = {
     required: ['path'],
     additionalProperties: false,
     properties: {
-      path: { type: 'string', description: '要抽取的文档；相对路径以车间根为基准。支持 .pdf / .docx / .xlsx' },
+      path: { type: 'string', description: '要抽取的文档；相对路径以工作区根为基准。支持 .pdf / .docx / .xlsx' },
     },
   },
   outputSchema: {

@@ -1,9 +1,9 @@
 // 能力 delete-path：默认进回收站，不做永久删除。
 // boundary=organize（只碰 workshopDir），writes=true，effect=fs，不可重复执行。
 //
-// 为什么默认是回收站：删除是不可逆操作，而工序是机械执行的，一次参数写错就是永久丢文件。
-// 这里的删除一律是「搬到 .my-workshop/trash/<runId>/」，并写一份清单（原路径、时间、
-// 哈希、来源运行、大小），要恢复就把它搬回去。永久清空不属于普通工序能力。
+// 为什么默认是回收站：删除是不可逆操作，而工作流是机械执行的，一次参数写错就是永久丢文件。
+// 这里的删除一律是「搬到 .agent-toolkit/trash（兼容 .my-workshop）/<runId>/」，并写一份清单（原路径、时间、
+// 哈希、来源运行、大小），要恢复就把它搬回去。永久清空不属于普通工作流能力。
 //
 // 硬边界：
 //   - 只允许工作区授权根内的相对路径；
@@ -16,7 +16,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
 
-const RESERVED = '.my-workshop';
+const RESERVED_NAMES = ['.agent-toolkit', '.my-workshop'];
+function reservedRootOf(realWorkshop) {
+  for (const name of RESERVED_NAMES) {
+    const dir = path.join(realWorkshop, name);
+    if (fs.existsSync(dir)) return { name, dir };
+  }
+  return { name: RESERVED_NAMES[0], dir: path.join(realWorkshop, RESERVED_NAMES[0]) };
+}
+function inReserved(realWorkshop, target) {
+  return RESERVED_NAMES.some((name) => isInside(target, path.join(realWorkshop, name)));
+}
 
 async function sha256Of(target) {
   const hash = crypto.createHash('sha256');
@@ -64,7 +74,7 @@ export async function run(input, ctx) {
     throw err;
   }
   if (typeof workshopDir !== 'string' || workshopDir === '') {
-    const err = new Error('DELETE_NO_WORKSHOP:没有工作区根；delete-path 只能在车间里用');
+    const err = new Error('DELETE_NO_WORKSHOP:没有工作区根；delete-path 只能在工作区里用');
     err.retryable = false;
     throw err;
   }
@@ -77,9 +87,10 @@ export async function run(input, ctx) {
     err.retryable = false;
     throw err;
   }
-  const reservedRoot = path.join(realWorkshop, RESERVED);
-  if (isInside(target, reservedRoot) || target === reservedRoot) {
-    const err = new Error(`DELETE_RESERVED:${RESERVED} 是运行数据与回收站自身，不允许删`);
+  const reserved = reservedRootOf(realWorkshop);
+  const reservedRoot = reserved.dir;
+  if (inReserved(realWorkshop, target)) {
+    const err = new Error(`DELETE_RESERVED:${reserved.name} 是运行数据与回收站自身，不允许删`);
     err.retryable = false;
     throw err;
   }
@@ -127,7 +138,7 @@ export async function run(input, ctx) {
 
   ctx?.signal?.throwIfAborted?.();
 
-  // 回收站放在 .my-workshop/trash/<runId>/，保留原相对路径结构
+  // 回收站放在 .agent-toolkit/trash（兼容 .my-workshop）/<runId>/，保留原相对路径结构
   const runId = typeof ctx?.runId === 'string' && ctx.runId !== '' ? ctx.runId : 'manual';
   const trashRoot = path.join(reservedRoot, 'trash', runId);
   await fsp.mkdir(trashRoot, { recursive: true });

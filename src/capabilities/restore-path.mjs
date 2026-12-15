@@ -8,7 +8,17 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isInside, realResolve } from '../core/paths.mjs';
 
-const RESERVED = '.my-workshop';
+const RESERVED_NAMES = ['.agent-toolkit', '.my-workshop'];
+function reservedRootOf(realWorkshop) {
+  for (const name of RESERVED_NAMES) {
+    const dir = path.join(realWorkshop, name);
+    if (fs.existsSync(dir)) return { name, dir };
+  }
+  return { name: RESERVED_NAMES[0], dir: path.join(realWorkshop, RESERVED_NAMES[0]) };
+}
+function inReserved(realWorkshop, target) {
+  return RESERVED_NAMES.some((name) => isInside(target, path.join(realWorkshop, name)));
+}
 
 async function readManifest(manifestPath) {
   try {
@@ -24,12 +34,12 @@ async function readManifest(manifestPath) {
 export async function run(input, ctx) {
   const workshopDir = ctx?.workshopDir;
   if (typeof workshopDir !== 'string' || workshopDir === '') {
-    const err = new Error('RESTORE_NO_WORKSHOP:没有工作区根；restore-path 只能在车间里用');
+    const err = new Error('RESTORE_NO_WORKSHOP:没有工作区根；restore-path 只能在工作区里用');
     err.retryable = false;
     throw err;
   }
   const realWorkshop = fs.realpathSync.native(workshopDir);
-  const trashRoot = path.join(realWorkshop, RESERVED, 'trash');
+  const trashRoot = path.join(reservedRootOf(realWorkshop).dir, 'trash');
 
   const runId = typeof input?.runId === 'string' && input.runId !== '' ? input.runId : '';
   const wantedRelative = typeof input?.relativePath === 'string' && input.relativePath !== '' ? input.relativePath : '';
@@ -87,7 +97,7 @@ export async function run(input, ctx) {
   }
 
   const originalTarget = realResolve(entry.relativePath, realWorkshop);
-  if (!isInside(originalTarget, realWorkshop) || isInside(originalTarget, path.join(realWorkshop, RESERVED))) {
+  if (!isInside(originalTarget, realWorkshop) || inReserved(realWorkshop, originalTarget)) {
     const err = new Error(`RESTORE_BAD_ORIGINAL:${entry.relativePath}`);
     err.retryable = false;
     throw err;

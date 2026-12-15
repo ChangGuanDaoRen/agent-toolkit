@@ -1,0 +1,24 @@
+{
+  "///": "复制为 mcp-servers.json 再改。敏感值必须写成 {\"source\":\"env\",\"name\":\"ENV_NAME\"}，不要在这里放明文 Token。enabled 默认 false：只有显式 true 的 Server 才会连接并注册工具。",
+  "servers": [
+    {
+      "id": "browser",
+      "transport": "stdio",
+      "command": "node",
+      "args": ["C:/tools/agent-browser/mcp-server.mjs"],
+      "env": {
+        "BROWSER_TOKEN": { "source": "env", "name": "AGENT_BROWSER_TOKEN" }
+      },
+      "enabled": false
+    },
+    {
+      "id": "github-remote",
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": { "source": "env", "name": "GITHUB_MCP_TOKEN" }
+      },
+      "enabled": false
+    }
+  ]
+}

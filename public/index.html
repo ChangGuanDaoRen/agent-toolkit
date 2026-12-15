@@ -5,15 +5,15 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f1e1b'/%3E%3Cpath d='M8 11h16M8 16h16M8 21h10' stroke='%23efebe0' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/assets/panel.css">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>工作区控制台 · my-workshop</title>
+<title>工作区控制台 · agent-toolkit</title>
 </head>
 <body>
-  <!-- 车间总览（照 my-agent 的委员会控制台）：数字卡 + 搜索 + 车间方框网格 + 最近运行 -->
+  <!-- 工作区总览（照 my-agent 的my-agent 控制台）：数字卡 + 搜索 + 工作区方框网格 + 最近运行 -->
   <div class="overview" id="consolePage">
     <div class="overview-head">
       <div>
         <h1>工作区控制台</h1>
-        <div class="sub">扫描范围内的车间。点一个车间进去看它的工序与运行；右侧「刷新」会重新扫一遍目录，新建的车间不用重启面板。</div>
+        <div class="sub">扫描范围内的工作区。点一个工作区进去看它的工作流与运行；右侧「刷新」会重新扫一遍目录，新建的工作区不用重启面板。</div>
       </div>
       <div class="grow"></div>
       <button class="btn ghost" id="consoleRefresh">刷新</button>
@@ -22,21 +22,21 @@
     <div class="stats" id="stats"></div>
 
     <div class="search-box">
-      <input id="search" type="search" placeholder="搜车间与工序：名字、路径、工序 id（Ctrl+K）" autocomplete="off" aria-label="搜车间与工序">
+      <input id="search" type="search" placeholder="搜工作区与工作流：名字、路径、工作流 id（Ctrl+K）" autocomplete="off" aria-label="搜工作区与工作流">
       <div class="search-hits hidden" id="searchHits"></div>
     </div>
 
-    <div class="section-title"><h2>车间</h2><span class="hint" id="wsHint"></span></div>
+    <div class="section-title"><h2>工作区</h2><span class="hint" id="wsHint"></span></div>
     <div class="member-grid" id="members"></div>
 
-    <div class="section-title"><h2>最近运行</h2><span class="hint">所有车间最近的运行，点一条直接进那条工序</span></div>
+    <div class="section-title"><h2>最近运行</h2><span class="hint">所有工作区最近的运行，点一条直接进那条工作流</span></div>
     <div class="feed" id="feed"></div>
 
     <div class="section-title"><h2>运行状态</h2><span class="hint">面板与今天的运行概况</span></div>
     <div class="runtime" id="runtime"></div>
   </div>
 
-  <!-- 车间页（照委员页）：侧栏工序列表 + 中栏工序的对话 -->
+  <!-- 工作区页（照Agent 页）：侧栏工作流列表 + 中栏工作流的对话 -->
   <div class="frame" id="framePage" hidden>
     <aside class="side" id="side"></aside>
     <div class="handle" id="handle" title="拖动调侧栏宽；双击复位"></div>

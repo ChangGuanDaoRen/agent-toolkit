@@ -8,21 +8,21 @@
 export const ERROR_HINTS = {
   // 路径与边界
   PATH_OUTSIDE_STAGING: '写入路径必须在本次运行的 staging 里；给相对路径，或先 promote-file',
-  PATH_OUTSIDE_OUTPUT: '交付落点必须在成品区或车间里',
-  PATH_OUTSIDE_WORKSHOP: 'read-file 只能读车间与 C:/central、C:/tools、C:/my；要放宽就设 MY_WORKSHOP_READ_ROOTS',
+  PATH_OUTSIDE_OUTPUT: '交付落点必须在成品区或工作区里',
+  PATH_OUTSIDE_WORKSHOP: 'read-file 只能读工作区与 C:/central、C:/tools、C:/my；要放宽就设 AGENT_TOOLKIT_READ_ROOTS',
   PATH_INSIDE_STAGING: '交付落点不能落在本次运行的暂存区里；换个文件名或目录',
   PROMOTE_TO_IS_DIR: '交付落点写成了目录；to 要是文件名（可以带子目录）',
   BOUNDARY_VIOLATION: '这一步的能力声明与执行条件不符；先查它的 boundary 与 writes，不要绕开它硬写',
   CAPABILITY_CONTRACT_MISSING: '能力合同缺字段；这是代码问题，不是调用参数问题',
 
-  // 引用与工序
+  // 引用与工作流
   REF_UNRESOLVED: '引用的步骤或字段解析不到；看错误里的 ref，改成 $input.* 或 $steps.<id>.output.*',
   PROGRAM_REF_UNRESOLVED: '引用只能指向更早的步骤；检查步骤顺序与字段名',
   PROGRAM_TYPE_MISMATCH: '上游输出类型与下游参数不兼容；中间加一个「化」的动作',
-  PROGRAM_INVALID: '工序格式不对；每步要有 id、capability、input',
-  INSTANCE_NOT_FOUND: '步骤里的 use 没有对应实例；先建 data/instances.json 或 <车间>/.my-workshop/instances.json',
+  PROGRAM_INVALID: '工作流格式不对；每步要有 id、capability、input',
+  INSTANCE_NOT_FOUND: '步骤里的 use 没有对应实例；先建 data/instances.json 或 <工作区>/.my-workshop/instances.json',
   UNKNOWN_CAPABILITY: '能力名不对；先 list 看可用的 id（函数与内置动作都能用）',
-  UNKNOWN_PROGRAM: '工序 id 不对；先 list 看有哪些，或按运行的存档再跑一次',
+  UNKNOWN_PROGRAM: '工作流 id 不对；先 list 看有哪些，或按运行的存档再跑一次',
   UNKNOWN_RUN: 'runId 形状不对或不存在；从 status 或面板里复制完整 runId',
   MAP_INVALID: 'map 的 over 必须是数组引用',
   MAP_FAILED: 'map 里有元素失败；先看前几条错误找共同原因，别逐个改数据',
@@ -84,9 +84,9 @@ export const ERROR_HINTS = {
   NOT_FOUND: '找不到对象；确认程序 id、能力名或路径',
   NOTHING_TO_RESUME: '这次运行没有可续的断点（全成功了，或还没开始）',
   RUN_ALREADY_SUCCEEDED: '这次运行已经成功了，不用续跑；要再跑就新起一次',
-  RESUME_MISMATCH: '存档里的步骤和当前工序对不上；按 run 目录里的 program.json 还原后再续',
+  RESUME_MISMATCH: '存档里的步骤和当前工作流对不上；按 run 目录里的 program.json 还原后再续',
   RESUME_OUTPUT_MISSING: '断点之前的某一步没有输出，不能继承；只能从更早的地方重跑',
-  PROGRAM_ARCHIVE_UNUSABLE: '这次运行没留下可用的程序存档；只能重跑原工序',
+  PROGRAM_ARCHIVE_UNUSABLE: '这次运行没留下可用的程序存档；只能重跑原工作流',
 };
 
 // 带变化的码按前缀兜底：LLM_HTTP_401 / 429 / 500、VERIFY_NUMBER_* 这类

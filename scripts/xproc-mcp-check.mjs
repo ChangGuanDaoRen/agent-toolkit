@@ -68,7 +68,7 @@ const note = (ok, label, extra = '') => {
   return ok;
 };
 
-// --- A：启动一条会跑一会儿的只读工序，拿到 runId 后立刻退出
+// --- A：启动一条会跑一会儿的只读工作流，拿到 runId 后立刻退出
 const a = startMcp(workshopDir);
 await a.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xproc-a' } });
 await a.call('tools/list', {});

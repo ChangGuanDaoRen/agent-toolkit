@@ -1,5 +1,5 @@
 // 能力 slice-text：按标题或行号从长文里切一段。
-// 「化」的一种：不改内容，只选范围。按标题切是长文工序最常用的——
+// 「化」的一种：不改内容，只选范围。按标题切是长文工作流最常用的——
 // 一份报告要拆成几节分别校对时，先切再交给 judge。
 // boundary=transform（不碰磁盘）、effect=pure。
 function splitLines(text) {

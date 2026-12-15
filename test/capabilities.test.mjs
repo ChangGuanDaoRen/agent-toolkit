@@ -420,7 +420,7 @@ test('draft-text 端到端：draft 的 text 经 encode-text 落盘并交付，�
 });
 
 // 28
-test('--workshop：一个车间一个进程，数据落在 <车间>/.my-workshop，程序根指向 <车间>/programs', async () => {
+test('--workshop：一个工作区一个进程，数据落在 <工作区>/.agent-toolkit（新默认布局）', async () => {
   const { spawn } = await import('node:child_process');
   const root = path.resolve(import.meta.dirname, '..');
   const workshop = await scratch('ws-workshop-');
@@ -450,8 +450,8 @@ test('--workshop：一个车间一个进程，数据落在 <车间>/.my-workshop
   assert.equal(payload.summary.status, 'succeeded');
   assert.equal(await fs.realpath(payload.summary.workshopRoot), await fs.realpath(workshop));
 
-  // 数据根确实在车间里，而不是工具箱的 data/
-  const staged = path.join(workshop, '.my-workshop', 'runs', payload.summary.runId, 'staging', 'out.txt');
+  // 数据根确实在工作区里（新目录 .agent-toolkit），而不是工具箱的 data/
+  const staged = path.join(workshop, '.agent-toolkit', 'runs', payload.summary.runId, 'staging', 'out.txt');
   assert.equal(await fs.readFile(staged, 'utf8'), 'workshop');
 });
 
@@ -508,26 +508,46 @@ test('内联程序不合格：未知能力 / 重复步骤 id / 空 steps 在起�
 });
 
 // 31
-test('工人表只列会调模型的函数；读写/编码这些是内置动作，单列不占名额', () => {
+test('统一 Capability Registry：单表、provider 分类、规范 ID + 旧 ID 别名都可查', () => {
   const caps = service.describeCapabilities();
   const ids = caps.map((item) => item.id);
-  // 测试里会注册临时能力，所以只断言「五个模型工人都在」且「没有一个内置动作混进来」
-  for (const id of ['extract', 'draft', 'draw', 'animate', 'judge']) assert.ok(ids.includes(id), `${id} 应在工人表`);
-  const builtinIds = service.describeBuiltins().map((item) => item.id);
-  for (const id of builtinIds) assert.equal(ids.includes(id), false, `内置动作 ${id} 不该出现在工人表`);
+  // 规范 ID 是领域化命名；旧 ID 仍在 legacyIds 里
+  for (const canonical of ['generation.extract', 'generation.draft', 'generation.draw', 'generation.animate', 'generation.judge',
+    'filesystem.read_file', 'filesystem.write_file', 'text.decode', 'data.verify', 'document.extract']) {
+    assert.ok(ids.includes(canonical), `${canonical} 应在统一能力表里`);
+  }
+  // 旧 ID 不再是注册键，但能通过别名解析到同一个规范合同
+  assert.equal(ids.includes('draft'), false);
+  const draft = service.describeOne('draft', 'full');
+  assert.equal(draft.id, 'generation.draft');
+  assert.ok(draft.legacyIds.includes('draft'));
+  assert.equal(draft.provider.type, 'llm');
+  assert.ok(Array.isArray(draft.effects) && draft.effects.includes('model.inference'));
+  assert.ok(['direct', 'workflow', 'internal'].includes(draft.exposure));
 
-  const llm = caps.find((item) => item.id === 'draft');
+  const read = service.describeOne('read-file', 'full');
+  assert.equal(read.id, 'filesystem.read_file');
+  assert.equal(read.provider.type, 'native');
+  assert.ok(read.effects.includes('filesystem.read'));
+  assert.equal(read.writeScope, 'none');
+  assert.equal(read.idempotency, 'idempotent');
+
+  // 旧视图（functions / builtins）仍可用，但只是一张表的派生过滤
+  const all = service.describeAll('summary');
+  assert.equal(all.functions.length, 5);
+  assert.ok(all.functions.some((item) => item.id === 'draft'));
+  assert.ok(all.builtins.some((item) => item.id === 'read-file'));
+  assert.equal(all.builtins.some((item) => item.id === 'draft'), false);
+  assert.ok(all.capabilities.every((item) => item.provider && typeof item.provider.type === 'string'));
+
+  // LLM 能力合同保留原 schema
+  const capsFull = service.describeCapabilities();
+  const llm = capsFull.find((item) => item.id === 'generation.draft');
   assert.equal(llm.inputSchema.properties.materials.type, 'string');
   assert.equal(llm.outputSchema.properties.usage.type, 'object');
-
-  // 不调模型的不能出现在工人表里
-  assert.equal(caps.some((item) => ['write-file', 'read-file', 'verify-data', 'fill-template'].includes(item.id)), false);
-
-  const builtins = service.describeBuiltins();
-  const write = builtins.find((item) => item.id === 'write-file');
+  const write = service.describeBuiltins().find((item) => item.id === 'filesystem.write_file');
   assert.ok(write);
   assert.equal(write.inputSchema.required.includes('base64'), true);
-  assert.equal(builtins.some((item) => item.id === 'draft'), false);
 });
 
 // 32

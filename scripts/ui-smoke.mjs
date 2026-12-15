@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 界面冒烟：临时车间 + 面板 + 无头 Edge（CDP 抓渲染后的文字），断言执行前预览在。
+// 界面冒烟：临时工作区 + 面板 + 无头 Edge（CDP 抓渲染后的文字），断言执行前预览在。
 // 不需要真实模型、不写用户数据；改面板后先跑这个再谈「完成」。任何一步超时都算失败。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -13,7 +13,7 @@ const REPO = path.dirname(HERE);
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'my-workshop-ui-'));
 const workshop = path.join(temp, 'ui-shop');
 await fs.mkdir(path.join(workshop, 'programs', 'smoke'), { recursive: true });
-await fs.writeFile(path.join(workshop, 'programs', 'smoke', 'manifest.json'), JSON.stringify({ id: 'smoke', title: '冒烟工序' }), 'utf8');
+await fs.writeFile(path.join(workshop, 'programs', 'smoke', 'manifest.json'), JSON.stringify({ id: 'smoke', title: '冒烟工作流' }), 'utf8');
 await fs.writeFile(path.join(workshop, 'programs', 'smoke', 'program.json'), JSON.stringify({
   steps: [
     { id: 'r', capability: 'read-file', input: { path: '$input.from' } },
@@ -44,7 +44,7 @@ try {
 
   const boot = await (await fetch(`http://127.0.0.1:${port}/api/workshops`)).json();
   const wsId = boot.workshops?.[0]?.id;
-  if (!wsId) throw new Error('面板没列出车间');
+  if (!wsId) throw new Error('面板没列出工作区');
   const overviewProbe = await fetch(`http://127.0.0.1:${port}/api/w/${wsId}/overview`);
   if (!overviewProbe.ok) throw new Error(`overview 接口 ${overviewProbe.status}：${(await overviewProbe.text()).slice(0, 300)}`);
 
@@ -63,7 +63,7 @@ try {
     }
     return 'still hidden';
   })()`, { timeoutMs: 15000 });
-  if (booted !== 'ready') throw new Error(`页面没进入工序页：${booted}`);
+  if (booted !== 'ready') throw new Error(`页面没进入工作流页：${booted}`);
   const text = await page.evaluate(`document.querySelector('#cusage')?.textContent?.trim() ?? ''`);
   const checks = [
     ['执行前预览（步数）', '2 步'],
@@ -74,11 +74,11 @@ try {
     console.log(`${ok ? '通过' : '失败'}  ${label}：${ok ? '有' : '没有'}「${needle}」`);
     if (!ok) failed = true;
   }
-  // 用量行只留关键数：工序 id 与运行次数等细节收进 title；id 仍在输入区标题上
+  // 用量行只留关键数：工作流 id 与运行次数等细节收进 title；id 仍在输入区标题上
   const headPid = await page.evaluate(`document.querySelector('#inputHead .pid')?.textContent?.trim() ?? ''`);
   const usageTitle = await page.evaluate(`document.querySelector('#cusage')?.title ?? ''`);
   const idOk = headPid === 'smoke' && usageTitle.includes('smoke');
-  console.log(`${idOk ? '通过' : '失败'}  工序 id 在输入区标题与悬停说明里（head=${headPid}）`);
+  console.log(`${idOk ? '通过' : '失败'}  工作流 id 在输入区标题与悬停说明里（head=${headPid}）`);
   if (!idOk) failed = true;
   const usageParts = (typeof text === 'string' ? text.split(' · ').filter(Boolean).length : 99);
   console.log(`${usageParts <= 4 ? '通过' : '失败'}  用量行只留关键读数（${usageParts} 段）`);

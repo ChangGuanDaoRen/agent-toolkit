@@ -1,7 +1,7 @@
 // 端到端验收脚本（不进 npm test，手工跑；真实进程、真实文件）：
 //   Agent 侧 MCP 客户端 → my-workshop MCP → detached worker → 产物 → Agent 读回执与任务卡
 // 覆盖用户在任务书第十节列的 11 项里的：
-//   1 指定工作区的 MCP 启动工序；2 worker 独立运行；3 MCP 退出；
+//   1 指定工作区的 MCP 启动工作流；2 worker 独立运行；3 MCP 退出；
 //   4 Workshop 继续跑；5 新连接找回；6 读结果并生成任务卡数据；
 //   7 list-dir 找历史成果；8 文档抽取 PDF/DOCX/XLSX；
 //   9 append-file + diff-text 处理结构化文件；10 机械验收后 commit；11 产物路径与 sha256 对账。
@@ -105,7 +105,7 @@ async function makeFixtures(dir) {
 
 /* ---------- Agent 侧：按 my-agent 的方式连 MCP ---------- */
 function makeClient(workshopDir, owner) {
-  // 与 my-agent 内核起车间 MCP 的方式一致：命令行带 --workshop，stdio 换行分帧
+  // 与 my-agent 内核起工作区 MCP 的方式一致：命令行带 --workshop，stdio 换行分帧
   return connect({
     serverName: `my-workshop-${owner}`,
     command: process.execPath,
@@ -130,10 +130,10 @@ async function stepOutput(client, summary, index) {
 /* ---------- 主流程 ---------- */
 const workshopDir = await fs.mkdtemp(path.join(os.tmpdir(), 'e2e-ws-'));
 await makeFixtures(workshopDir);
-// 车间里放一份「历史成果」，给 list-dir 用
+// 工作区里放一份「历史成果」，给 list-dir 用
 await fs.writeFile(path.join(workshopDir, 'old-result.txt'), '上一轮的结论', 'utf8');
 
-// 1/2：A 连接 → 启动工序（应交给独立 worker）
+// 1/2：A 连接 → 启动工作流（应交给独立 worker）
 const a = makeClient(workshopDir, 'a');
 await a.start();
 const text = Array.from({ length: 3000 }, (_, i) => `第${i}行`).join('\n');
@@ -143,15 +143,15 @@ const started = await callTool(a, 'run_inline', {
   steps: [{ id: 'many', capability: 'split-lines', input: { text: '$item.text' }, map: { over: '$input.items' }, concurrency: 1 }],
   input: { items: Array.from({ length: 400 }, (_, i) => ({ text: `${i}|${text}` })) },
 });
-note(typeof started.runId === 'string', '1 Agent 通过工作区 MCP 启动工序', started.runId);
+note(typeof started.runId === 'string', '1 Agent 通过工作区 MCP 启动工作流', started.runId);
 note(started.workshop === workshopDir, '回执带正确工作区身份', String(started.workshop));
 
 const runId = started.runId;
 const runMeta = JSON.parse(await fs.readFile(path.join(workshopDir, '.my-workshop', 'runs', runId, 'run.json'), 'utf8'));
-note(runMeta.exec === 'worker', '2 工序交给独立 worker 进程', `pid=${runMeta.pid}`);
+note(runMeta.exec === 'worker', '2 工作流交给独立 worker 进程', `pid=${runMeta.pid}`);
 
 const beforeExit = await callTool(a, 'inspect', { runId });
-note(beforeExit.state === 'running', 'A 退出前工序仍在跑', beforeExit.state);
+note(beforeExit.state === 'running', 'A 退出前工作流仍在跑', beforeExit.state);
 
 // 3：MCP 退出
 await a.close();
@@ -161,7 +161,7 @@ note(true, '3 Agent 侧 MCP 连接已关闭');
 const b = makeClient(workshopDir, 'b');
 await b.start();
 const waited = await callTool(b, 'wait', { runId, timeoutMs: 60000 });
-note(waited.summary?.status === 'succeeded', '4/5 新连接找回并等到工序完成（工序不依赖旧连接存活）', String(waited.summary?.status));
+note(waited.summary?.status === 'succeeded', '4/5 新连接找回并等到工作流完成（工作流不依赖旧连接存活）', String(waited.summary?.status));
 
 // 6：任务卡数据（my-agent 的 workshop-card.js 解析的就是这种形状）
 const card = {
@@ -218,7 +218,7 @@ const steps = pipeline.summary?.steps ?? [];
 note(steps[1]?.output?.afterBytes === 16, '9 append-file 追加并给出前后大小', `${steps[1]?.output?.beforeBytes}→${steps[1]?.output?.afterBytes}`);
 note(steps[2]?.output?.addedLines === 1, '9 diff-text 给出结构化差异', `+${steps[2]?.output?.addedLines}`);
 note(steps[3]?.status === 'succeeded', '10 机械验收通过后才交付', steps[3]?.status);
-note(pipeline.summary?.status === 'succeeded', '10/11 工序整体成功（验收在前、commit 在后）');
+note(pipeline.summary?.status === 'succeeded', '10/11 工作流整体成功（验收在前、commit 在后）');
 
 const delivered = steps[4]?.output;
 if (delivered?.path) {

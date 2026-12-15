@@ -1,5 +1,5 @@
 // 能力 merge-text：把多段文本按分隔符拼成一段。
-// 长文工序里最常见的「化」：三份提炼、几段草稿，先合并再交给 draft 或 judge。
+// 长文工作流里最常见的「化」：三份提炼、几段草稿，先合并再交给 draft 或 judge。
 // boundary=transform（不碰磁盘）、effect=pure。
 export async function run(input) {
   const raw = input?.parts;

@@ -6,6 +6,7 @@
 //   1. 目录里必须有 run.json（pid、程序哈希、步骤名册），否则重启后什么都不认识；
 //   2. 取消必须跨进程可用：写 logs/cancel.json，再按 pid 结束进程；
 //   3. 每一步都必须有超时，能力自己接 signal，接不住的用 race 兜底。
+import { getEnv } from './env.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -14,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { getExecutable, getProgram, normalizeProgram, isStandardCapability } from './registry.mjs';
 import { loadConfig } from './config.mjs';
 import { loadInstances } from './instances.mjs';
-import { checkContext, isRepeatable } from './policy.mjs';
+import { checkContext, isRepeatable, isRetryableCapability } from './policy.mjs';
+import { dispatchProvider } from '../providers/invoke.mjs';
 import { validate } from './validate.mjs';
 import { isInside } from './paths.mjs';
 import { renameWithRetry } from './file-lock.mjs';
@@ -22,7 +24,7 @@ import { hintFor } from './hints.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, '..', '..');
-// 独立 worker 的入口：每 run 一个 detached 进程，工序不再绑在 MCP/面板/内核进程上
+// 独立 worker 的入口：每 run 一个 detached 进程，工作流不再绑在 MCP/面板/内核进程上
 const WORKER_ENTRY = path.join(HERE, 'worker.mjs');
 
 // 单步默认超时；能力合同里的 timeoutMs 优先
@@ -34,7 +36,7 @@ const MAX_ATTEMPTS = 2;
 const RUN_ID_RE = /^run-\d{8}-\d+$/;
 
 // 本进程里出现过的所有 run：`<dataRoot>::<runId>` -> 记录。
-// 不同车间是不同数据根，各自可能从 001 开始编号；只按 runId 当键会串读、串取消。
+// 不同工作区是不同数据根，各自可能从 001 开始编号；只按 runId 当键会串读、串取消。
 const runs = new Map();
 const runKeyOf = (runId) => `${dataRoot()}::${runId}`;
 // 已经分配出去的最大序号，保证进程内单调递增
@@ -152,7 +154,7 @@ async function readJsonFile(target) {
 
 // data 根目录可被环境变量顶掉（测试用来指向临时目录）
 function dataRoot() {
-  const override = process.env.MY_WORKSHOP_DATA_DIR;
+  const override = getEnv('DATA_DIR');
   return override ? path.resolve(override) : path.join(PROJECT_ROOT, 'data');
 }
 
@@ -249,8 +251,8 @@ class EventLog {
 
 // 取 a.b.c
 // 路径取值：a.b.c 的点路径 + items[0] 的数组下标。
-// 为什么要下标：list-dir / split-lines 的输出是列表，工序要「取第一条」就得能写 items[0]。path；
-// 以前没有这个语法，委员只能多跑一步数组加工，或者干脆取不到。
+// 为什么要下标：list-dir / split-lines 的输出是列表，工作流要「取第一条」就得能写 items[0]。path；
+// 以前没有这个语法，Agent只能多跑一步数组加工，或者干脆取不到。
 function pick(source, dotted) {
   let cursor = source;
   for (const segment of dotted.split('.')) {
@@ -371,7 +373,8 @@ function invokeWithTimeout(capability, input, ctxBase, runSignal, timeoutMs) {
   const signal = AbortSignal.any([runSignal, stepController.signal]);
   const ctx = { ...ctxBase, signal };
 
-  const promise = Promise.resolve().then(() => capability.run(input, ctx));
+  // 统一 Provider 分派：native / llm / mcp 在这里被一层隔开，Workflow Runtime 不关心具体实现。
+  const promise = Promise.resolve().then(() => dispatchProvider(capability, input, ctx));
   // 输掉 race 的那一边可能后失败，这里先接住，别变成 unhandled rejection
   promise.catch(() => {});
 
@@ -403,7 +406,7 @@ async function attemptWithRetry(stepDef, stepInput, ctx, runSignal, timeoutMs, o
     attempt += 1;
     runSignal?.throwIfAborted?.();
     outcome = await attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs);
-    const repeatable = outcome.capability ? isRepeatable(outcome.capability.boundary) : false;
+    const repeatable = outcome.capability ? isRetryableCapability(outcome.capability) : false;
     if (!outcome.ok && outcome.error?.retryable === true && repeatable && attempt < MAX_ATTEMPTS) {
       // 重试也要让人看见：原始失败、第几次重试、错误码分开报，别只在最后说「失败了」
       await onRetry?.({ attempt, nextAttempt: attempt + 1, error: outcome.error });
@@ -534,7 +537,7 @@ async function buildSummary(record) {
   if (usage.total_tokens > 0) summary.usage = usage;
 
   // 真的用了哪些模型：每一步（含 map 元素）自己报了 model 才算。
-  // 为什么要有：summary.model 只是「配置里的默认模型」，一旦工序用了 role 或显式 model，
+  // 为什么要有：summary.model 只是「配置里的默认模型」，一旦工作流用了 role 或显式 model，
   // 实际跑的可能完全不是它——只给默认值等于静默换模型。这里把实际用到的列出来，
   // 与配置默认值放在一起，调用方一眼能对账。
   const usedModels = new Set();
@@ -583,7 +586,8 @@ async function execute(record, program, input, options) {
     stagingDir: record.stagingDir,
     outputDir: record.outputDir,
     logsDir: record.logsDir,
-    // 车间根：exec 边界的写入范围就是它；没有 --workshop 时为空，exec 类能力会直接拒绝
+    dataDir: dataRoot(),
+    // 工作区根：exec 边界的写入范围就是它；没有 --workshop 时为空，exec 类能力会直接拒绝
     workshopDir: record.workshopRoot,
     // 起跑时定格的模型配置与读根：能力只用 ctx 里的，不再回头读环境变量
     config: record.config,
@@ -790,7 +794,7 @@ async function execute(record, program, input, options) {
 
           // 只有「错误自称可重试」且「这一步重复执行安全」才补一次尝试。
           // commit 是唯一不可重复的边界：重复就是覆盖成品。
-          const repeatable = outcome.capability ? isRepeatable(outcome.capability.boundary) : false;
+          const repeatable = outcome.capability ? isRetryableCapability(outcome.capability) : false;
           if (!outcome.ok && outcome.error?.retryable === true && repeatable && attempt < MAX_ATTEMPTS) {
             await events.emit({ ...base, attempt, status: 'retrying', error: String(outcome.error?.message ?? outcome.error) });
             continue;
@@ -901,7 +905,7 @@ async function execute(record, program, input, options) {
 /**
  * 提交时的静态校验：每个 $steps.<id>.output.<字段> 必须指向「前面存在且真有的字段」。
  * 以前只在跑到那一步才知道引用写错（REF_UNRESOLVED），前面已经烧掉的模型调用全白费；
- * 批量工序动辄 20–30 步，写错一个字段位置就能浪费十几次调用。
+ * 批量工作流动辄 20–30 步，写错一个字段位置就能浪费十几次调用。
  * 只查能静态确定的：步骤 id 与 outputSchema 的顶层字段；$input.* 不查（运行时才知道）。
  */
 /**
@@ -945,7 +949,7 @@ export function validateProgram(ref) {
   }
   const last = executables[executables.length - 1];
   const outputFields = Object.keys(last?.capability?.outputSchema?.properties ?? {});
-  // 交付前先验收：有 commit 却没有在它之前的 verify 步骤，给一条提醒（不拦，历史工序可能就这么写的）
+  // 交付前先验收：有 commit 却没有在它之前的 verify 步骤，给一条提醒（不拦，历史工作流可能就这么写的）
   const warnings = [];
   const commitIndex = program.steps.findIndex((step) => {
     try { return getExecutable(step.capability).boundary === 'commit'; } catch { return false; }
@@ -1116,16 +1120,16 @@ async function startRunLocal(programRef, input = {}, options = {}) {
 
   const startedAt = nowIso();
   const programHash = safeProgramHash(program.steps);
-  // 配置与读根在这里定格：面板同一个进程里有多个车间，环境变量会被下一个请求改掉；
-  // 跑一次要 5 分钟的工序不该中途换到别的车间的模型端点上去。
+  // 配置与读根在这里定格：面板同一个进程里有多个工作区，环境变量会被下一个请求改掉；
+  // 跑一次要 5 分钟的工作流不该中途换到别的工作区的模型端点上去。
   const configSnapshot = options.config ?? loadConfig();
   const readRoots = options.readRoots
-    ?? String(process.env.MY_WORKSHOP_READ_ROOTS ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+    ?? String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const stepTimeoutDefault = options.stepTimeoutMs
-    ?? (Number(process.env.MY_WORKSHOP_STEP_TIMEOUT_MS) || 0);
-  const workshopRoot = process.env.MY_WORKSHOP_WORKSHOP_DIR ? path.resolve(process.env.MY_WORKSHOP_WORKSHOP_DIR) : null;
+    ?? (Number(getEnv('STEP_TIMEOUT_MS')) || 0);
+  const workshopRoot = getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null;
   const runTimeoutMs =
-    options.timeoutMs ?? (Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) > 0 ? Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) : 0);
+    options.timeoutMs ?? (Number(getEnv('RUN_TIMEOUT_MS')) > 0 ? Number(getEnv('RUN_TIMEOUT_MS')) : 0);
 
   // run.json 是给「另一个进程 / 重启后的自己」看的：pid、程序哈希、步骤名册
   await fs.writeFile(
@@ -1190,7 +1194,7 @@ async function startRunLocal(programRef, input = {}, options = {}) {
 
 /**
  * 续跑：拿一次已经失败的运行，把已经成功的步骤原样继承，从第一个没成功的步骤接着跑。
- * 为什么需要：一条 20 步的工序跑到第 15 步因为一个参数写错失败，重跑整条要再烧 15 次模型调用。
+ * 为什么需要：一条 20 步的工作流跑到第 15 步因为一个参数写错失败，重跑整条要再烧 15 次模型调用。
  * 续跑会生成新的 runId（旧 run 不动，审计链不断），summary 里带 resumedFrom。
  * options.patch = { stepId: { 输入字段: 值 } }：把失败那步的输入补上或改掉。
  */
@@ -1419,7 +1423,7 @@ async function hydrateOutput(runDir, output) {
 
 /** 看一次运行：summary + 当前状态。本进程在跑就走内存，跑完/别的进程就跑磁盘。
  *  默认只给摘要：每步的状态、耗时、错误、输出大小；大输出留在盘上，要全文用 result 取。
- *  以前默认把每步 output 全搬回来，委员平均每次 run 要轮询 2.4 次 inspect，每次都在搬同样的东西。
+ *  以前默认把每步 output 全搬回来，Agent平均每次 run 要轮询 2.4 次 inspect，每次都在搬同样的东西。
  */
 function summarizeOutput(output) {
   if (output === undefined) return undefined;
@@ -1622,8 +1626,8 @@ export async function getResult(runId, options = {}) {
 }
 
 /**
- * 车间总览：最近的运行，按 runId 倒序。
- * 主任要「宏观把握」，就得能一眼看到车间里在跑什么、跑到哪一步、有没有失败，
+ * 工作区总览：最近的运行，按 runId 倒序。
+ * 主任要「宏观把握」，就得能一眼看到工作区里在跑什么、跑到哪一步、有没有失败，
  * 而不是逐个 runId 去 inspect。
  */
 export async function listRuns(limit = 20) {
@@ -1632,7 +1636,7 @@ export async function listRuns(limit = 20) {
   try {
     entries = await fs.readdir(runsRoot(), { withFileTypes: true });
   } catch (err) {
-    if (err.code === 'ENOENT') return { runs: [], workshopRoot: process.env.MY_WORKSHOP_WORKSHOP_DIR ?? null };
+    if (err.code === 'ENOENT') return { runs: [], workshopRoot: getEnv('WORKSHOP_DIR') ?? null };
     throw err;
   }
   const ids = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort().reverse().slice(0, Math.max(1, Math.min(200, limit)));
@@ -1670,7 +1674,7 @@ export async function listRuns(limit = 20) {
       steps: summary.steps.map((step) => ({ id: step.id, capability: step.capability, status: step.status, durationMs: step.durationMs ?? null })),
     });
   }
-  return { runs: list, workshopRoot: process.env.MY_WORKSHOP_WORKSHOP_DIR ? path.resolve(process.env.MY_WORKSHOP_WORKSHOP_DIR) : null };
+  return { runs: list, workshopRoot: getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null };
 }
 
 /**
@@ -1766,7 +1770,7 @@ export async function cancelRun(runId, options = {}) {
  * 环境变量 MY_WORKSHOP_INPROCESS=1 / 0 可以强制开关（排障用）。
  */
 function shouldDetach(programRef) {
-  const asked = process.env.MY_WORKSHOP_INPROCESS;
+  const asked = getEnv('INPROCESS');
   if (asked === '1') return false;
   if (asked === '0') return true;
   let program = null;
@@ -1835,12 +1839,12 @@ async function startRunDetached(programRef, input = {}, options = {}) {
   const startedAt = nowIso();
   const programHash = safeProgramHash(program.steps);
   const readRoots = options.readRoots
-    ?? String(process.env.MY_WORKSHOP_READ_ROOTS ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+    ?? String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const stepTimeoutDefault = options.stepTimeoutMs
-    ?? (Number(process.env.MY_WORKSHOP_STEP_TIMEOUT_MS) || 0);
-  const workshopRoot = process.env.MY_WORKSHOP_WORKSHOP_DIR ? path.resolve(process.env.MY_WORKSHOP_WORKSHOP_DIR) : null;
+    ?? (Number(getEnv('STEP_TIMEOUT_MS')) || 0);
+  const workshopRoot = getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null;
   const runTimeoutMs =
-    options.timeoutMs ?? (Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) > 0 ? Number(process.env.MY_WORKSHOP_RUN_TIMEOUT_MS) : 0);
+    options.timeoutMs ?? (Number(getEnv('RUN_TIMEOUT_MS')) > 0 ? Number(getEnv('RUN_TIMEOUT_MS')) : 0);
 
   // spec：父进程交给 worker 的全部上下文。只有调用方显式传了 config 才随它落盘，
   // 否则 worker 自己读配置文件（同一份环境变量），密钥不额外写盘。
@@ -1875,7 +1879,7 @@ async function startRunDetached(programRef, input = {}, options = {}) {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    env: { ...process.env, MY_WORKSHOP_WORKER: '1' },
+    env: { ...process.env, AGENT_TOOLKIT_WORKER: '1', MY_WORKSHOP_WORKER: '1' },
   });
   child.on('error', () => {});
   child.unref();
@@ -2071,7 +2075,7 @@ async function liveSummaryFromDisk(runId) {
 
 /**
  * worker 进程的入口函数：从 run 目录把上下文全部读回来，接着跑完并写 summary。
- * 父进程只负责建目录与 spawn，工序本体在这里执行。
+ * 父进程只负责建目录与 spawn，工作流本体在这里执行。
  */
 export async function executeRunDir(runDir) {
   const logsDir = path.join(runDir, 'logs');

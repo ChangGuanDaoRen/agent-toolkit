@@ -1,13 +1,15 @@
 // 唯一对外入口：注册内置能力、扫程序目录加载程序、把 runner 的动作转出去。
 // 上层（CLI、将来的 MCP）只认这几个方法，不直接碰 registry / runner。
 //
-// 程序目录可以有多个：工具箱自带的全局工装库 + 车间本地的 programs/。
-// 同 id 时后加载的（车间本地）覆盖先加载的（全局），这样车间能改工装而不动全局库。
+// 程序目录可以有多个：工具箱自带的全局Workflow库 + 工作区本地的 programs/。
+// 同 id 时后加载的（工作区本地）覆盖先加载的（全局），这样工作区能改Workflow而不动全局库。
+import { getEnv } from './env.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadInstances } from './instances.mjs';
+import { contractView } from './contract.mjs';
 import {
   registerCapability,
   registerBuiltin,
@@ -18,6 +20,7 @@ import {
   getBuiltin,
   listCapabilities as registryListCapabilities,
   listBuiltins as registryListBuiltins,
+  listLlmCapabilities as registryListLlmCapabilities,
   listPrograms as registryListPrograms,
   markStandard,
 } from './registry.mjs';
@@ -55,16 +58,18 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, '..', '..');
 const GLOBAL_PROGRAMS_DIR = path.join(PROJECT_ROOT, 'programs');
 
-// 工人（函数）：会调模型的那五个。委员只能挑这些组成工序。
-// 判据：函数 = 内含一次模型调用；不调模型的不是工人，是执行器的动作。
-registerCapability(extractContract.id, extractContract);
-registerCapability(draftContract.id, draftContract);
-registerCapability(drawContract.id, drawContract);
-registerCapability(animateContract.id, animateContract);
-registerCapability(judgeContract.id, judgeContract);
+// 能力（函数）：会调模型的那五个。Agent只能挑这些组成工作流。
+// 判据：函数 = 内含一次模型调用；不调模型的不是能力，是执行器的动作。
+// 统一 Capability Registry：不再有「函数 / 内置动作」两张表；
+// 这里按 provider 类型注册：LLM Provider（模型驱动）与 Native Provider（本地确定性代码）。
+registerCapability(extractContract.id, extractContract, { provider: 'llm' });
+registerCapability(draftContract.id, draftContract, { provider: 'llm' });
+registerCapability(drawContract.id, drawContract, { provider: 'llm' });
+registerCapability(animateContract.id, animateContract, { provider: 'llm' });
+registerCapability(judgeContract.id, judgeContract, { provider: 'llm' });
 
 // 内置动作：执行器的语法（读写、编解码、拼模板、切行、剥壳、结构校验）。
-// 它们不进工人表，但仍要守边界、可被工序引用——没有它们，模型步骤之间无法交接。
+// 它们不进能力表，但仍要守边界、可被工作流引用——没有它们，模型步骤之间无法交接。
 registerBuiltin(readFileContract.id, readFileContract);
 registerBuiltin(listDirContract.id, listDirContract);
 registerBuiltin(appendFileContract.id, appendFileContract);
@@ -95,21 +100,31 @@ registerBuiltin(verifyNumberContract.id, verifyNumberContract);
 // 测试进程里临时注册的能力不在快照里，那条程序就只能在本进程执行。
 markStandard();
 
-// 程序根目录：全局在前，车间本地在后（后加载的覆盖同 id）
+// 工作流根目录：全局在前，工作区本地在后（后加载的覆盖同 id）。
+// 新约定 workflows/ 优先；旧 programs/ 继续扫（兼容旧工作区与旧测试）。
 function programRoots() {
-  const roots = [GLOBAL_PROGRAMS_DIR];
-  const extra = process.env.MY_WORKSHOP_PROGRAMS_DIR;
-  if (extra) {
-    const resolved = path.resolve(extra);
+  const roots = [];
+  const add = (dir) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
     if (!roots.includes(resolved)) roots.push(resolved);
+  };
+  const globalWorkflows = path.join(PROJECT_ROOT, 'workflows');
+  if (fsSync.existsSync(globalWorkflows)) add(globalWorkflows);
+  add(GLOBAL_PROGRAMS_DIR);
+  add(getEnv('PROGRAMS_DIR'));
+  const ws = getEnv('WORKSHOP_DIR');
+  if (ws) {
+    if (fsSync.existsSync(path.join(ws, 'workflows'))) add(path.join(ws, 'workflows'));
+    if (fsSync.existsSync(path.join(ws, 'programs'))) add(path.join(ws, 'programs'));
   }
   return roots;
 }
 
 // 影子加载：扫每个根目录下的子目录，manifest.json + program.json 齐全才算一个程序
-// onError：装错一个工序不要拖死整张清单（面板一个进程要看多个车间），把错误交给调用方报出来。
+// onError：装错一个工作流不要拖死整张清单（面板一个进程要看多个工作区），把错误交给调用方报出来。
 async function loadPrograms(onError) {
-  // 实例表按数据根读一次就够；工序里写 use 的步骤在这一层展开成 capability + input
+  // 实例表按数据根读一次就够；工作流里写 use 的步骤在这一层展开成 capability + input
   const instances = loadInstances();
   for (const root of programRoots()) {
     let entries = [];
@@ -146,8 +161,8 @@ async function loadPrograms(onError) {
 await loadPrograms();
 
 /**
- * 按当前环境变量重新装载工序表（能力不动）。
- * 面板服务多个车间，每处理一个车间前调一次；装不成功的工序只进 errors，不进表。
+ * 按当前环境变量重新装载工作流表（能力不动）。
+ * 面板服务多个工作区，每处理一个工作区前调一次；装不成功的工作流只进 errors，不进表。
  * 返回 [{ program, error }]。
  */
 export async function reloadPrograms() {
@@ -164,7 +179,7 @@ export const getResult = runner.getResult;
 export const waitRun = runner.waitRun;
 export const compareRuns = runner.compareRuns;
 
-/** 车间表现：最近 days 天的运行摘要里聚合能力、模型与按天数据。 */
+/** 工作区表现：最近 days 天的运行摘要里聚合能力、模型与按天数据。 */
 export async function stats({ days = 7 } = {}) {
   const { collectRunStats } = await import('./stats.mjs');
   const asked = Number(days);
@@ -192,12 +207,33 @@ export function listPrograms() {
   return registryListPrograms();
 }
 
+/** 全部规范能力 ID（统一单表；含 native / llm / mcp）。 */
 export function listCapabilities() {
   return registryListCapabilities();
 }
 
+/** 兼容视图：旧「内置动作」= native provider 的能力（旧 ID）。 */
 export function listBuiltins() {
   return registryListBuiltins();
+}
+
+/** 兼容视图：旧「函数」= llm provider 的能力（旧 ID）。 */
+export function listLlmCapabilities() {
+  return registryListLlmCapabilities();
+}
+
+/** 显式注册/注销远程能力（MCP Client 管理器使用）。 */
+export { registerCapability, registerBuiltin, unregisterCapability, hasCapability, CAPABILITY_ALIASES, canonicalCapabilityId, legacyIdsOf } from './registry.mjs';
+
+/** 统一调用入口（MCP capability_invoke / CLI capability invoke 用）。 */
+export { invokeCapability, dispatchProvider } from '../providers/invoke.mjs';
+
+// provider 集合与契约视图（新模型的主视图）
+export function describeContracts() {
+  return registryListCapabilities().map((id) => {
+    const def = getCapability(id);
+    return { ...contractView(def), summary: summaryOf(def) };
+  });
 }
 
 // 给 CLI / MCP 用的只读视图：带上标题/步数/边界，不改动上面两个只返回 id 数组的约定
@@ -213,98 +249,109 @@ export function describePrograms() {
   });
 }
 
-// 一句话摘要：list 摘要模式用。委员先看这一层，需要细节再查单个。
+// 一句话摘要：list 摘要模式用。先看能力自己声明的 summary，再看服务端摘要表。
 const SUMMARIES = {
-  'read-file': '任意文件读成 base64 + 字节数 + sha256',
-  'write-file': '写入本次运行的暂存区（staging），只收 base64',
-  'decode-text': 'base64 → 文本，非法 UTF-8 报 NOT_UTF8',
-  'encode-text': '文本 → base64 + 字节数 + sha256',
-  'promote-file': '把暂存区文件交付出去（默认 output/<runId>，给 to 可落车间根）',
-  'verify-data': '机械判定：字节数/字数/哈希/包含与排除/JSON 结构',
-  'strip-fence': '剥掉代码块围栏，按标记截出指定段',
-  'split-lines': '文本 → 条目数组（去空行、去项目符号）',
-  'fill-template': '把值填进 {{名字}} 模板；数组按行拼接',
-  'merge-text': '多段文本按分隔符合并成一段',
-  'slice-text': '按标题或行号从长文里切一段',
-  'replace-text': '按锚点改文本，返回改后全文与次数',
-  'verify-number': '数值判：阈值、区间、期望值与误差范围',
-  // 第二阶段新增
-  'list-dir': '发现工作区里的文件：深度、类型、名称过滤、分页；不读内容',
-  'extract-document': 'PDF / DOCX / XLSX → 结构化文本（页、段落、表格、工作表）',
-  'append-file': '往暂存区文件尾部追加（JSONL/日志），不覆盖，回前后大小',
-  'diff-text': '两段文本的统一 diff：增删改行数与逐行内容',
-  // 第三阶段新增
-  'json-get': '按 JSON Pointer 或点路径取 JSON 字段',
-  'json-set': '按路径 set / create / delete JSON 字段（操作类型必须显式）',
-  'csv-parse': '真 CSV 解析：引号、字段内逗号与换行、BOM、列数不一致如实报',
-  'csv-build': '二维数组/对象数组 → CSV，必要时加引号，可带 BOM',
-  'array-transform': '数组过滤、排序、去重、取字段（白名单操作符，无表达式）',
-  'move-path': '工作区内移动文件/目录；同名默认改版本号，可覆盖前备份',
-  'delete-path': '删除进回收站（.my-workshop/trash/<runId>）并写清单，可恢复',
-  'restore-path': '把回收站里的文件搬回原位；原位置有东西时存成 .restored',
-  extract: '把材料压成要点；给 schema 则做结构化抽取，输出 data',
-  draft: '把材料排成成稿；超过 maxChars 自动重写一次',
-  draw: '画一张 SVG（原样文本，剥壳交给 strip-fence）',
-  animate: '画一张会动的 SVG（SMIL 或 @keyframes）',
-  judge: '按验收清单做语义判定；可带 reference 对照原文',
+  'filesystem.read_file': '任意文件读成 base64 + 字节数 + sha256',
+  'filesystem.write_file': '写入本次运行的暂存区（staging），只收 base64',
+  'filesystem.list_directory': '发现工作区里的文件：深度、类型、名称过滤、分页；不读内容',
+  'filesystem.append_file': '往暂存区文件尾部追加（JSONL/日志），不覆盖，回前后大小',
+  'filesystem.move_path': '工作区内移动文件/目录；同名默认改版本号，可覆盖前备份',
+  'filesystem.delete_path': '删除进回收站（.agent-toolkit/trash/<runId>）并写清单，可恢复',
+  'filesystem.restore_path': '把回收站里的文件搬回原位；原位置有东西时存成 .restored',
+  'filesystem.promote_file': '把暂存区文件交付出去（默认 output/<runId>，给 to 可落工作区根）',
+  'text.decode': 'base64 → 文本，非法 UTF-8 报 NOT_UTF8',
+  'text.encode': '文本 → base64 + 字节数 + sha256',
+  'text.replace': '按锚点改文本，返回改后全文与次数',
+  'text.merge': '多段文本按分隔符合并成一段',
+  'text.slice': '按标题或行号从长文里切一段',
+  'text.diff': '两段文本的统一 diff：增删改行数与逐行内容',
+  'text.strip_fence': '剥掉代码块围栏，按标记截出指定段',
+  'text.split_lines': '文本 → 条目数组（去空行、去项目符号）',
+  'text.fill_template': '把值填进 {{名字}} 模板；数组按行拼接',
+  'data.json.get': '按 JSON Pointer 或点路径取 JSON 字段',
+  'data.json.set': '按路径 set / create / delete JSON 字段（操作类型必须显式）',
+  'data.csv.parse': '真 CSV 解析：引号、字段内逗号与换行、BOM、列数不一致如实报',
+  'data.csv.build': '二维数组/对象数组 → CSV，必要时加引号，可带 BOM',
+  'data.array.transform': '数组过滤、排序、去重、取字段（白名单操作符，无表达式）',
+  'data.verify': '机械判定：字节数/字数/哈希/包含与排除/JSON 结构',
+  'data.verify_number': '数值判：阈值、区间、期望值与误差范围',
+  'document.extract': 'PDF / DOCX / XLSX → 结构化文本（页、段落、表格、工作表）',
+  'generation.extract': '把材料压成要点；给 schema 则做结构化抽取，输出 data',
+  'generation.draft': '把材料排成成稿；超过 maxChars 自动重写一次',
+  'generation.draw': '画一张 SVG（原样文本，剥壳交给 text.strip_fence）',
+  'generation.animate': '画一张会动的 SVG（SMIL 或 @keyframes）',
+  'generation.judge': '按验收清单做语义判定；可带 reference 对照原文',
 };
 
-/** 能力的一句话摘要：先看能力自己声明的 summary，再看服务端摘要表。
- *  为什么要两处：新能力如果只加代码不加摘要，list 里就是一条空话，
- *  Agent 只能去读 schema 猜用途——那等于「能调但不知道怎么用」。 */
+/** 能力的一句话摘要：先看能力自己声明的 summary，再看服务端摘要表。 */
 export function summaryOf(contract) {
   const own = typeof contract.summary === 'string' ? contract.summary.trim() : '';
   if (own !== '') return own;
   return SUMMARIES[contract.id] ?? '';
 }
 
-function brief(contract) {
+function brief(contract, viewId = contract.id) {
   const inputProps = contract.inputSchema?.properties ?? {};
+  const required = contract.inputSchema?.required ?? Object.keys(inputProps);
   const outputs = Object.keys(contract.outputSchema?.properties ?? {});
   return {
-    id: contract.id,
+    id: viewId,
     summary: summaryOf(contract),
-    needs: contract.inputSchema?.required ?? Object.keys(inputProps),
-    optional: Object.keys(inputProps).filter((key) => !(contract.inputSchema?.required ?? []).includes(key)),
+    needs: required,
+    optional: Object.keys(inputProps).filter((key) => !required.includes(key)),
     gives: outputs,
+    provider: { type: contract.provider?.type ?? 'native' },
+    exposure: contract.exposure ?? 'direct',
+    ...(viewId !== contract.id ? { canonicalId: contract.id } : {}),
   };
+}
+
+function full(contract, viewId = contract.id) {
+  return {
+    ...contractView(contract),
+    ...(viewId !== contract.id ? { id: viewId, canonicalId: contract.id } : {}),
+    summary: summaryOf(contract),
+    needs: contract.inputSchema?.required ?? Object.keys(contract.inputSchema?.properties ?? {}),
+    gives: Object.keys(contract.outputSchema?.properties ?? {}),
+  };
+}
+
+// legacyId：functions / builtins 两个旧视图使用旧 ID（extract、read-file），旧 Agent 不用改；
+// capabilities 是统一新视图（规范 ID + legacyIds）。
+function legacyOf(contract) {
+  return contract.legacyIds?.[0] ?? contract.id;
 }
 
 export function describeCapabilities() {
-  return registryListCapabilities().map((id) => getCapability(id));
+  return registryListCapabilities().map((id) => {
+    const def = getCapability(id);
+    return { ...contractView(def), summary: summaryOf(def), needs: def.inputSchema?.required ?? [], gives: Object.keys(def.outputSchema?.properties ?? {}) };
+  });
 }
 
-// 内置动作的只读视图：形状与函数相同，但 list 里单列，不占工人名额。
+/** 兼容视图：native provider 的能力（规范 ID）。 */
 export function describeBuiltins() {
-  return registryListBuiltins().map((id) => getBuiltin(id));
+  return registryListBuiltins().map((id) => getBuiltin(id)).map((def) => ({
+    ...contractView(def),
+    summary: summaryOf(def),
+    needs: def.inputSchema?.required ?? [],
+    gives: Object.keys(def.outputSchema?.properties ?? {}),
+  }));
 }
 
-// list 的两种视图：summary 只给「要什么、给什么」，full 才带完整 schema。
 export function describeAll(detail = 'summary') {
-  if (detail === 'full') {
-    const full = (contract) => ({
-      id: contract.id,
-      summary: summaryOf(contract),
-      boundary: contract.boundary,
-      effect: contract.effect,
-      writes: contract.writes,
-      reversible: contract.reversible,
-      timeoutMs: contract.timeoutMs ?? null,
-      inputSchema: contract.inputSchema,
-      outputSchema: contract.outputSchema,
-    });
-    return {
-      functions: registryListCapabilities().map((id) => full(getCapability(id))),
-      builtins: registryListBuiltins().map((id) => full(getBuiltin(id))),
-    };
-  }
+  const all = registryListCapabilities().map((id) => getCapability(id));
+  const isLlm = (def) => def.provider?.type === 'llm';
+  const make = detail === 'full' ? full : brief;
   return {
-    functions: registryListCapabilities().map((id) => brief(getCapability(id))),
-    builtins: registryListBuiltins().map((id) => brief(getBuiltin(id))),
+    capabilities: all.map((def) => make(def)),
+    // 兼容视图：functions = LLM provider（旧「函数」）、builtins = native provider（旧「内置动作」）
+    functions: all.filter(isLlm).map((def) => make(def, legacyOf(def))),
+    builtins: all.filter((def) => !isLlm(def)).map((def) => make(def, legacyOf(def))),
   };
 }
 
-// 查一条程序（工序）的步骤——委员看示例时最需要的就是「别人怎么写的」
+// 查一条程序（workflow）的步骤
 export function describeProgramOne(id) {
   const program = getProgram(id);
   return {
@@ -316,21 +363,57 @@ export function describeProgramOne(id) {
 }
 
 export function describeOne(id, detail = 'full') {
-  const contract = (() => {
-    try { return getCapability(id); } catch { return getBuiltin(id); }
-  })();
-  if (detail === 'full') {
-    return {
-      id: contract.id,
-      summary: summaryOf(contract),
-      boundary: contract.boundary,
-      effect: contract.effect,
-      writes: contract.writes,
-      reversible: contract.reversible,
-      timeoutMs: contract.timeoutMs ?? null,
-      inputSchema: contract.inputSchema,
-      outputSchema: contract.outputSchema,
-    };
-  }
+  const contract = getCapability(id);
+  if (detail === 'full') return full(contract);
   return brief(contract);
+}
+
+// ---------------- MCP Client（外部 MCP Server → 统一 Capability） ----------------
+let activeMcpManager = null;
+
+export function getMcpManager() {
+  return activeMcpManager;
+}
+
+/**
+ * 初始化当前进程的 MCP Client Manager（连接配置里 enabled:true 的 Server，
+ * 把远程工具注册为 mcp.<server>.<tool> Capability）。
+ * options 透传 createMcpClientManager：config / configPath / allowPrivateNetwork / connect / log。
+ */
+export async function initMcp(options = {}) {
+  if (activeMcpManager && options.force !== true) return activeMcpManager;
+  if (activeMcpManager && options.force === true) {
+    await activeMcpManager.closeAll().catch(() => {});
+  }
+  const { createMcpClientManager } = await import('../mcp/client/index.mjs');
+  const { setMcpManager } = await import('../providers/mcp.mjs');
+  activeMcpManager = createMcpClientManager({
+    projectRoot: PROJECT_ROOT,
+    workshopRoot: getEnv('WORKSHOP_DIR') ?? undefined,
+    ...options,
+  });
+  setMcpManager(activeMcpManager);
+  if (options.connect !== false) await activeMcpManager.connectAll().catch(() => {});
+  return activeMcpManager;
+}
+
+export async function closeMcp() {
+  if (!activeMcpManager) return;
+  await activeMcpManager.closeAll().catch(() => {});
+  activeMcpManager = null;
+}
+
+export function mcpStatus(serverId) {
+  if (!activeMcpManager) return { configured: false, servers: [] };
+  return activeMcpManager.status(serverId);
+}
+
+/** 当前工作区根（env WORKSHOP_DIR；没绑工作区返回 null）。 */
+export function workshopRoot() {
+  return getEnv('WORKSHOP_DIR') ?? null;
+}
+
+/** 一个能力的 exposure（供 capability_list 过滤）。 */
+export function exposureOf(id) {
+  return getCapability(id).exposure ?? 'direct';
 }

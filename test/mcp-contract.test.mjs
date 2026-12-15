@@ -32,7 +32,7 @@ async function startMcp() {
   });
   const request = (message) => new Promise((resolve, reject) => {
     const before = lines.length;
-    const timer = setTimeout(() => reject(new Error(`MCP 没有回包：${JSON.stringify(message).slice(0, 80)}`)), 5000);
+    const timer = setTimeout(() => reject(new Error(`MCP 没有回包：${JSON.stringify(message).slice(0, 80)}`)), 20000);
     const tick = setInterval(() => {
       if (lines.length <= before) return;
       clearInterval(tick);

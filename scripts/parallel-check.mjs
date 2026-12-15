@@ -1,7 +1,7 @@
 // 并行调度验收（不进 npm test，手工跑）：用真实 MCP 工具调用证明 Agent 侧「先启动、再并行等」。
 //
 // 测的是行为，不是提示词：
-//   1. 三条互不依赖的工序都用 waitMs=0 启动，各自拿到 runId，总启动耗时远小于跑完的耗时；
+//   1. 三条互不依赖的工作流都用 waitMs=0 启动，各自拿到 runId，总启动耗时远小于跑完的耗时；
 //   2. 三条并行 wait 的总耗时接近「最慢那一条」，而不是三条之和；
 //   3. 三条 runId 互不相同、各自属于同一个工作区且状态可独立观察。
 //
@@ -37,7 +37,7 @@ const call = async (name, args) => {
   try { return JSON.parse(text); } catch { return text; }
 };
 
-// 一条「要跑一两秒」的标准工序：map 摊开足够多元素
+// 一条「要跑一两秒」的标准工作流：map 摊开足够多元素
 const text = Array.from({ length: 4000 }, (_, i) => `row-${i}`).join('\n');
 const makeProgram = (id, elements) => ({
   id,
@@ -59,7 +59,7 @@ for (const [id, elements] of [['par-a', 700], ['par-b', 700], ['par-c', 700]]) {
   started.push(await call('run_inline', makeProgram(id, elements)));
 }
 const startCost = Date.now() - startMs;
-note(started.every((item) => typeof item.runId === 'string'), '三条工序都用 waitMs=0 启动并各自拿到 runId', `${startCost}ms`);
+note(started.every((item) => typeof item.runId === 'string'), '三条工作流都用 waitMs=0 启动并各自拿到 runId', `${startCost}ms`);
 note(new Set(started.map((item) => item.runId)).size === 3, '三条 runId 互不相同', started.map((item) => item.runId).join('、'));
 note(startCost < 4000, '启动本身不阻塞（没有被第一条跑完拖住）', `${startCost}ms`);
 

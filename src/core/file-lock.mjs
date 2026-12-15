@@ -22,6 +22,7 @@
 // 已知边界（如实写）：
 //   - 进程被 SIGKILL 会留下锁文件；同机靠「pid 已死」恢复，跨机只能人工删。
 //   - pid 复用（旧 pid 被新进程占用）会让死锁看起来像活的；概率低，代价是「等不到锁」而不是「数据被覆盖」。
+import { getEnv } from './env.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -296,7 +297,7 @@ export async function withPathLock(target, action, options = {}) {
   const lockFile = lockPathFor(target);
   const askedTimeout = Number.isFinite(options.timeoutMs)
     ? options.timeoutMs
-    : (Number(process.env.MY_WORKSHOP_LOCK_TIMEOUT_MS) || 10_000);
+    : (Number(getEnv('LOCK_TIMEOUT_MS')) || 10_000);
   const timeoutMs = Math.max(0, askedTimeout);
   const gateTimeoutMs = Number.isFinite(options.gateTimeoutMs) ? Math.max(50, options.gateTimeoutMs) : 2_000;
   const owner = options.owner ?? {};

@@ -1,7 +1,7 @@
 // 能力 move-path：在工作区授权根内把一个文件/目录挪到另一个位置。
 // boundary=organize（只能碰 workshopDir），writes=true，effect=fs，不可重复执行。
 //
-// 为什么不是任意 rename：车间里「整理产物」是真实需求（把 draft 挪进 archive/、按日期归档），
+// 为什么不是任意 rename：工作区里「整理产物」是真实需求（把 draft 挪进 archive/、按日期归档），
 // 但一个能对任意路径 rename 的接口就是任意破坏能力。这里的硬边界：
 //   - 源与目标都必须落在 workshopDir 真实路径之内（junction / symlink 展开后判）；
 //   - 不允许把东西挪进 .my-workshop（那是运行数据，不是业务文件）；
@@ -12,7 +12,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { isInside, realResolve } from '../core/paths.mjs';
 
-const RESERVED = '.my-workshop';
+const RESERVED_NAMES = ['.agent-toolkit', '.my-workshop'];
+function reservedRootOf(realWorkshop) {
+  for (const name of RESERVED_NAMES) {
+    const dir = path.join(realWorkshop, name);
+    if (fs.existsSync(dir)) return { name, dir };
+  }
+  return { name: RESERVED_NAMES[0], dir: path.join(realWorkshop, RESERVED_NAMES[0]) };
+}
+function inReserved(realWorkshop, target) {
+  return RESERVED_NAMES.some((name) => isInside(target, path.join(realWorkshop, name)));
+}
 
 async function sha256Of(target) {
   const hash = crypto.createHash('sha256');
@@ -53,7 +63,7 @@ export async function run(input, ctx) {
     throw err;
   }
   if (typeof workshopDir !== 'string' || workshopDir === '') {
-    const err = new Error('MOVE_NO_WORKSHOP:没有工作区根；move-path 只能在车间里用');
+    const err = new Error('MOVE_NO_WORKSHOP:没有工作区根；move-path 只能在工作区里用');
     err.retryable = false;
     throw err;
   }
@@ -64,8 +74,8 @@ export async function run(input, ctx) {
   if (!isInside(source, realWorkshop)) throw new Error(`PATH_OUTSIDE_WORKSHOP:${from}`);
   if (!isInside(target, realWorkshop)) throw new Error(`PATH_OUTSIDE_WORKSHOP:${to}`);
   // 运行数据不是业务文件：搬进 .my-workshop 会让下一次运行把成品当成垃圾
-  if (isInside(target, path.join(realWorkshop, RESERVED)) || isInside(source, path.join(realWorkshop, RESERVED))) {
-    const err = new Error(`MOVE_RESERVED:${RESERVED} 是运行数据目录，不参与业务搬运`);
+  if (inReserved(realWorkshop, target) || inReserved(realWorkshop, source)) {
+    const err = new Error(`MOVE_RESERVED:${reservedRootOf(realWorkshop).name} 是运行数据目录，不参与业务搬运`);
     err.retryable = false;
     throw err;
   }

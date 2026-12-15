@@ -2,4 +2,7 @@ data/
 temp/
 node_modules/
 config.json
+mcp-servers.json
 .my-workshop/
+.agent-toolkit/
+*.bak*

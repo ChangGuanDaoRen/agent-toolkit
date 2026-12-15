@@ -43,10 +43,10 @@ export async function run(input, ctx) {
     throw new Error(`PATH_OUTSIDE_STAGING:${from}`);
   }
 
-  // 交付落点：项目就是车间目录，成品就该落在项目里。
-  //   to 给了 → 落车间里的 to；
-  //   没给但车间存在 → 落车间根下的 name；
-  //   没有车间（纯 CLI 单跑）→ 落本次成品区 output/<runId>。
+  // 交付落点：项目就是工作区目录，成品就该落在项目里。
+  //   to 给了 → 落工作区里的 to；
+  //   没给但工作区存在 → 落工作区根下的 name；
+  //   没有工作区（纯 CLI 单跑）→ 落本次成品区 output/<runId>。
   // 三条路都按真实路径判边界，junction 也带不出去。
   const to = typeof input?.to === 'string' && input.to.trim() !== '' ? input.to.trim() : '';
   const workshopDir = ctx?.workshopDir;
@@ -226,7 +226,7 @@ export const contract = {
     properties: {
       path: { type: 'string', description: '暂存区里的文件（相对 stagingDir 或 staging 内的绝对路径）' },
       name: { type: 'string', description: '交付文件名/相对路径，可带子目录；缺省用源文件名' },
-      to: { type: 'string', description: '交付到车间里的哪个位置（相对车间根）；缺省用 name 落在车间根' },
+      to: { type: 'string', description: '交付到工作区里的哪个位置（相对工作区根）；缺省用 name 落在工作区根' },
       onConflict: { type: 'string', enum: ['version', 'fail', 'overwrite'], description: '同名文件怎么办：version（默认，换 name-v2）| fail（报 FILE_EXISTS）| overwrite（先备份再覆盖）' },
       overwrite: { type: 'boolean', description: '等价 onConflict=overwrite：先备份旧文件再覆盖' },
     },

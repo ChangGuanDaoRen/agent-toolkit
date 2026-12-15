@@ -12,6 +12,7 @@ test('每个能力在 list 摘要里都有一句话，且带 boundary/effect/wri
   const all = service.describeAll('summary');
   const ids = [...all.functions, ...all.builtins].map((item) => item.id);
   assert.ok(ids.length >= 25, `能力总数异常：${ids.length}`);
+  assert.equal(all.capabilities.length, ids.length, 'capabilities 统一视图应与 functions+builtins 等量');
   for (const item of [...all.functions, ...all.builtins]) {
     assert.ok(typeof item.summary === 'string' && item.summary.trim() !== '', `${item.id} 缺摘要`);
     assert.ok(item.needs.length > 0, `${item.id} 至少要有必填输入（或说明不需要）`);
@@ -31,9 +32,11 @@ test('每个能力在 list 摘要里都有一句话，且带 boundary/effect/wri
 });
 
 test('单个能力可查（list {id} 的等价调用）：说明与 schema 都在', () => {
+  // 旧 ID 通过别名解析到规范 ID；规范 ID 直接查也认
   for (const id of ['list-dir', 'extract-document', 'append-file', 'diff-text', 'json-set', 'csv-parse', 'array-transform', 'move-path', 'delete-path', 'restore-path']) {
     const one = service.describeOne(id);
-    assert.equal(one.id, id);
+    assert.ok(one.legacyIds.includes(id), `${id} 应作为 legacyIds 保留`);
+    assert.equal(one.id, service.describeOne(one.id).id);
     assert.ok(one.summary.trim() !== '', `${id} 单查也要有摘要`);
     assert.ok(Object.keys(one.inputSchema?.properties ?? {}).length > 0, `${id} 要有输入 schema`);
     assert.ok(Object.keys(one.outputSchema?.properties ?? {}).length > 0, `${id} 要有输出 schema`);

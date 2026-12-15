@@ -1,4 +1,4 @@
-// 车间表现统计：从运行摘要里聚合能力、模型与按天的成功率、耗时、重试、token。
+// 工作区表现统计：从运行摘要里聚合能力、模型与按天的成功率、耗时、重试、token。
 // 纯函数（不读盘），service 负责把最近的 run 摘要喂进来，方便测试。
 export function collectRunStats({ runs = [], sinceMs = 0 } = {}) {
   const byCapability = new Map();

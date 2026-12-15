@@ -1,17 +1,18 @@
-// 实例：一组常用的工人参数。工序步骤写 use:"实例名"，input 里的同名参数覆盖实例。
-// 以前这段只在 MCP 的 run_inline 里展开，于是「文件里的工序能写 use」只写在 README 上，
-// 真放进 programs/ 就会被当成「缺 capability」拒掉。现在放进核心：文件工序、内联程序、
-// 续跑时从存档取回的工序，都走同一套展开规则。
+// 实例：一组常用的能力参数。工作流步骤写 use:"实例名"，input 里的同名参数覆盖实例。
+// 以前这段只在 MCP 的 run_inline 里展开，于是「文件里的工作流能写 use」只写在 README 上，
+// 真放进 programs/ 就会被当成「缺 capability」拒掉。现在放进核心：文件工作流、内联程序、
+// 续跑时从存档取回的工作流，都走同一套展开规则。
+import { getEnv } from './env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** 会读的实例文件，先车间后项目级（后者只作兜底）。 */
+/** 会读的实例文件，先工作区后项目级（后者只作兜底）。 */
 export function instancesFiles() {
   const files = [];
-  const dataDir = process.env.MY_WORKSHOP_DATA_DIR;
+  const dataDir = getEnv('DATA_DIR');
   if (dataDir) files.push(path.join(path.resolve(dataDir), 'instances.json'));
   files.push(path.join(PROJECT_ROOT, 'data', 'instances.json'));
   return files;

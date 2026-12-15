@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// 交互体验回归（在 ui-smoke 之外）：车间刷新发现、同名车间、取消提示、
-// 长输入折叠、新建工序校验提示、窄屏可用性。
+// 交互体验回归（在 ui-smoke 之外）：工作区刷新发现、同名工作区、取消提示、
+// 长输入折叠、新建工作流校验提示、窄屏可用性。
 // 全部用真面板 + 真浏览器（无头 Edge/Chrome），不依赖真实模型。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -35,14 +35,14 @@ async function makeWorkshop(dir, programs = {}) {
 
 const longId = 'a-very-long-program-name-without-any-space-0123456789-abcdefghij-lmno';
 const alpha = await makeWorkshop(path.join(root, 'alpha'), {
-  // 长工序名 + 长错误：窄屏最容易在这里撑破布局
+  // 长工作流名 + 长错误：窄屏最容易在这里撑破布局
   [longId]: [
     { id: 'read-it', capability: 'read-file', input: { path: '$input.from' } },
   ],
   echo: [
     { id: 'w', capability: 'write-file', input: { path: 'out.txt', base64: 'aGVsbG8=' } },
   ],
-  // 慢工序：map 200 个元素、并发 1 逐个落盘，用来在跑的过程中点停止
+  // 慢工作流：map 200 个元素、并发 1 逐个落盘，用来在跑的过程中点停止
   slow: [
     {
       id: 'loop', capability: 'write-file', concurrency: 1,
@@ -52,7 +52,7 @@ const alpha = await makeWorkshop(path.join(root, 'alpha'), {
   ],
 });
 await fs.writeFile(path.join(alpha, 'seed.txt'), 'seed', 'utf8');
-// 两条同名不同路径的车间
+// 两条同名不同路径的工作区
 await makeWorkshop(path.join(root, 'a', 'dup'), { one: [{ id: 'w', capability: 'write-file', input: { path: 'x.txt', base64: 'YQ==' } }] });
 await makeWorkshop(path.join(root, 'b', 'dup'), { two: [{ id: 'w', capability: 'write-file', input: { path: 'y.txt', base64: 'Yg==' } }] });
 
@@ -81,7 +81,7 @@ try {
   }
   if (!ready) throw new Error(`面板没起来：${panelErr.slice(-400)}`);
 
-  /* ---------- 1) 刷新能发现运行期间新建的车间 ---------- */
+  /* ---------- 1) 刷新能发现运行期间新建的工作区 ---------- */
   browser = await launchBrowser({ timeoutMs: 15000 });
   const consolePage = await openPage(browser, `${base}/`, { timeoutMs: 15000 });
   const booted = await consolePage.evaluate(`(async () => {
@@ -94,7 +94,7 @@ try {
     }
     return 'no cards';
   })()`);
-  check(booted === 'ready', '控制台加载出车间卡片', String(booted));
+  check(booted === 'ready', '控制台加载出工作区卡片', String(booted));
   // 扫描范围要如实显示：API 报的 depth 与页面上写的一致（默认 3，改环境变量也要跟着变）
   const runtimeNote = await consolePage.evaluate(`document.querySelector('#runtime .note')?.textContent ?? ''`);
   const apiScan = await getJson('/api/console');
@@ -104,7 +104,7 @@ try {
 
   await makeWorkshop(path.join(root, 'beta'), { ping: [{ id: 'w', capability: 'write-file', input: { path: 'b.txt', base64: 'Yg==' } }] });
   const stillOld = await consolePage.evaluate(`[...document.querySelectorAll('.member-card')].map((n) => n.dataset.ws)`);
-  check(!stillOld.includes('beta'), '不刷新时新车间还没出现（说明刷新确实在做事）', JSON.stringify(stillOld));
+  check(!stillOld.includes('beta'), '不刷新时新工作区还没出现（说明刷新确实在做事）', JSON.stringify(stillOld));
 
   const refreshed = await consolePage.evaluate(`(async () => {
     document.querySelector('#consoleRefresh').click();
@@ -115,22 +115,22 @@ try {
     }
     return { ids: [...document.querySelectorAll('.member-card')].map((n) => n.dataset.ws), toast: document.querySelector('#toast')?.textContent ?? '' };
   })()`);
-  check(refreshed.ids.includes('beta'), '点刷新后新车间出现', JSON.stringify(refreshed.ids));
+  check(refreshed.ids.includes('beta'), '点刷新后新工作区出现', JSON.stringify(refreshed.ids));
   check(/新增/.test(refreshed.toast) && /beta/.test(refreshed.toast), '刷新给出「新增了什么」的反馈', refreshed.toast);
 
-  /* ---------- 2) 同名车间：两个都能访问，不静默去重 ---------- */
+  /* ---------- 2) 同名工作区：两个都能访问，不静默去重 ---------- */
   const cards = await consolePage.evaluate(`[...document.querySelectorAll('.member-card')].map((n) => ({ id: n.dataset.ws, path: n.querySelector('.path')?.textContent ?? '' }))`);
   const dups = cards.filter((card) => /dup/.test(card.id));
-  check(dups.length === 2, '两个同名（dup）车间都列出来', JSON.stringify(dups.map((d) => d.id)));
-  check(new Set(dups.map((d) => d.id)).size === 2, '同名车间 id 不同', JSON.stringify(dups.map((d) => d.id)));
+  check(dups.length === 2, '两个同名（dup）工作区都列出来', JSON.stringify(dups.map((d) => d.id)));
+  check(new Set(dups.map((d) => d.id)).size === 2, '同名工作区 id 不同', JSON.stringify(dups.map((d) => d.id)));
   for (const dup of dups) {
     const ok = (await fetch(`${base}/api/w/${encodeURIComponent(dup.id)}/overview`)).ok;
-    check(ok, `同名车间可访问：${dup.id}`, dup.path);
+    check(ok, `同名工作区可访问：${dup.id}`, dup.path);
   }
   const ambiguous = await fetch(`${base}/api/w/dup/overview`);
   check(ambiguous.status === 404, '歧义的裸 slug 不被乱猜（404）', String(ambiguous.status));
 
-  /* ---------- 3) 搜索仍然能搜到同名车间 ---------- */
+  /* ---------- 3) 搜索仍然能搜到同名工作区 ---------- */
   const searched = await consolePage.evaluate(`(async () => {
     const box = document.querySelector('#search');
     box.value = 'dup';
@@ -138,7 +138,7 @@ try {
     await new Promise((r) => setTimeout(r, 120));
     return [...document.querySelectorAll('#searchHits .search-hit')].map((n) => n.textContent);
   })()`);
-  check(searched.length >= 2, '搜索 dup 命中两条同名车间', JSON.stringify(searched.slice(0, 3)));
+  check(searched.length >= 2, '搜索 dup 命中两条同名工作区', JSON.stringify(searched.slice(0, 3)));
 
   /* ---------- 4) 长输入在历史里默认折叠 ---------- */
   const longText = '长'.repeat(1200);
@@ -181,7 +181,7 @@ try {
     program: 'slow',
     input: { items: Array.from({ length: 4000 }, (_, index) => ({ name: `f/${index}.txt` })) },
   });
-  check(slow.status === 200 && slow.data?.runId, '慢工序启动（用来在运行中点停止）', JSON.stringify(slow.data));
+  check(slow.status === 200 && slow.data?.runId, '慢工作流启动（用来在运行中点停止）', JSON.stringify(slow.data));
   const slowRun = slow.data.runId;
   const cancelToast = await (async () => {
     const page = await openPage(browser, `${base}/w/alpha/p/slow`, { timeoutMs: 15000 });
@@ -219,7 +219,7 @@ try {
     await new Promise((r) => setTimeout(r, 200));
   }
 
-  /* ---------- 6) 新建工序：说明与校验提示 ---------- */
+  /* ---------- 6) 新建工作流：说明与校验提示 ---------- */
   const modal = await wsPage.evaluate(`(async () => {
     document.querySelector('.side-add')?.click();
     await new Promise((r) => setTimeout(r, 120));
@@ -240,7 +240,7 @@ try {
       hidden: err ? err.classList.contains('hidden') : true,
     };
   })()`);
-  check(modal.ok === true, '打开新建工序弹窗', String(modal.ok));
+  check(modal.ok === true, '打开新建工作流弹窗', String(modal.ok));
   check((modal.labels ?? []).some((label) => /保存时自动校验/.test(label)), '弹窗说明写成「保存时自动校验」', JSON.stringify(modal.labels));
   check(modal.stillOpen === true && modal.hidden === false, '缺 capability 时弹窗不关、就地报错', String(modal.errorText));
   check(/steps\[0\]/.test(modal.errorText ?? '') && /capability/.test(modal.errorText ?? ''), '报错指出具体哪一步、缺什么', String(modal.errorText));
@@ -249,7 +249,7 @@ try {
     const box = document.querySelector('.modal-box');
     const idField = box?.querySelector('input');
     if (!idField) return { ok: false };
-    idField.value = '半截工序';
+    idField.value = '半截工作流';
     window.confirm = () => false;
     document.querySelector('.modal-mask').click();
     await new Promise((r) => setTimeout(r, 80));
@@ -263,11 +263,11 @@ try {
   check(guardCheck.closedAfterConfirm === true, '确认之后才关掉', JSON.stringify(guardCheck));
   await wsPage.evaluate(`document.querySelector('.modal-mask')?.remove()`);
 
-  /* ---------- 6.5) 长工序名 / 长错误 / 长路径：不撑破布局 ---------- */
+  /* ---------- 6.5) 长工作流名 / 长错误 / 长路径：不撑破布局 ---------- */
   {
     const longPath = path.join(alpha, `${'very-long-directory-name-'.repeat(3)}missing.txt`);
     const started2 = await postJson(`/api/w/alpha/run`, { program: longId, input: { from: longPath } });
-    check(started2.status === 200, '长名字工序能启动', JSON.stringify(started2.data));
+    check(started2.status === 200, '长名字工作流能启动', JSON.stringify(started2.data));
     const longRun = started2.data?.runId;
     for (let i = 0; i < 100; i += 1) {
       const state = await getJson(`/api/w/alpha/run/${longRun}`);
@@ -291,7 +291,7 @@ try {
         .map((node) => node.tagName + '.' + String(node.className).split(' ')[0]);
       return { overflow: doc.scrollWidth - doc.clientWidth, offenders };
     })()`);
-    check(metrics.overflow <= 1, '320px 长工序名/长错误不撑出横向滚动', `溢出 ${metrics.overflow}px ${JSON.stringify(metrics.offenders)}`);
+    check(metrics.overflow <= 1, '320px 长工作流名/长错误不撑出横向滚动', `溢出 ${metrics.overflow}px ${JSON.stringify(metrics.offenders)}`);
     await page.send('Emulation.clearDeviceMetricsOverride');
     await page.close();
   }
@@ -318,7 +318,7 @@ try {
     check(metrics.overflow <= 1, `${label} 控制台没有横向溢出`, `溢出 ${metrics.overflow}px`);
     check(metrics.searchIn && metrics.refreshIn, `${label} 搜索框与刷新键都在屏幕内`, JSON.stringify(metrics));
 
-    // 车间页：输入区与运行键、侧栏抽屉
+    // 工作区页：输入区与运行键、侧栏抽屉
     const narrowPage = await openPage(browser, `${base}/w/alpha/p/echo`, { timeoutMs: 15000 });
     await narrowPage.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await narrowPage.evaluate(`(async () => {
@@ -348,7 +348,7 @@ try {
         drawer,
       };
     })()`);
-    check(frame.overflow <= 1, `${label} 车间页没有横向溢出`, `溢出 ${frame.overflow}px`);
+    check(frame.overflow <= 1, `${label} 工作区页没有横向溢出`, `溢出 ${frame.overflow}px`);
     check(frame.runIn === true, `${label} 运行键在屏幕内`, JSON.stringify({ runIn: frame.runIn }));
     check(frame.drawer === null || (frame.drawer.open === true && frame.drawer.closedByEsc === true), `${label} 侧栏抽屉能开能关`, JSON.stringify(frame.drawer));
     await narrowPage.close();

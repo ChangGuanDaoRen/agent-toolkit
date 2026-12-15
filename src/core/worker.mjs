@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// 每 run 一个独立进程：工序不再跑在 MCP / 面板 / 内核进程里。
+// 每 run 一个独立进程：工作流不再跑在 MCP / 面板 / 内核进程里。
 //
-// 为什么要有它：以前 run_inline 直接在当前进程执行工序，Agent 关掉 MCP 子进程、
-// 内核回收宿主进程、面板重启，都会把正在跑的工序一起带走，只剩一份事后补的 abandoned 摘要。
+// 为什么要有它：以前 run_inline 直接在当前进程执行工作流，Agent 关掉 MCP 子进程、
+// 内核回收宿主进程、面板重启，都会把正在跑的工作流一起带走，只剩一份事后补的 abandoned 摘要。
 // 现在父进程只做三件事：建 run 目录、写 spec、spawn（detached + unref + stdio ignore）拿 runId；
-// 工序本体在这个进程里跑。父进程退出、重启、断连都不影响它；
+// 工作流本体在这个进程里跑。父进程退出、重启、断连都不影响它；
 // 别的进程凭 runId 读盘查状态、等结果、发取消。
 //
 // 用法（由 runner.startRun 调起，不要手工带参数跑）：
 //   node src/core/worker.mjs <run 目录>
+import { getEnv } from './env.mjs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -85,11 +86,11 @@ try {
   process.on('unhandledRejection', (reason) => {
     writeCrashSummary(`WORKER_UNHANDLED:${reason?.message ?? reason}`).finally(() => process.exit(1));
   });
-  // service.mjs 装载时会注册全部内置工人与动作（并 markStandard），
+  // service.mjs 装载时会注册全部内置能力与动作（并 markStandard），
   // runner 的能力查找依赖这一层，必须先于执行导入。
   await import('./service.mjs');
   // 测试或扩展用的附加能力模块（可选）：只影响这一个 worker 进程
-  const extra = process.env.MY_WORKSHOP_CAPABILITIES_MODULE;
+  const extra = getEnv('CAPABILITIES_MODULE');
   // Windows 上 import 绝对路径会报 ERR_UNSUPPORTED_ESM_URL_SCHEME（'c:' 不是支持的 scheme），
   // 必须转成 file:// URL。以前这条路只在 POSIX 上能用，Windows 上等于「配了也不生效」。
   if (extra) await import(pathToFileURL(path.resolve(extra)).href);

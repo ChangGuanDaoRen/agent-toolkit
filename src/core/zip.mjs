@@ -1,6 +1,6 @@
 // 无依赖的最小 zip 读取：中央目录 → 本地文件头 → inflateRaw。
 // 为什么自己写：DOCX / XLSX 就是一个 zip 包，Node 自带 zlib 就够；
-// 为一个「读进 xml」的需求引入第三方 zip 库，等于给每个车间多一份供应链与体积。
+// 为一个「读进 xml」的需求引入第三方 zip 库，等于给每个工作区多一份供应链与体积。
 // 只支持 store（0）与 deflate（8）两种压缩——Office 文件只用这两种。
 import zlib from 'node:zlib';
 

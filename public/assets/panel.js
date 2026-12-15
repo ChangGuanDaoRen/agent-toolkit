@@ -1,9 +1,9 @@
-// my-workshop 面板前端（2026-12-13 第四版：界面照 my-agent，车间类比委员、工序类比对话）。
+// agent-toolkit 面板前端（2026-12-13 第四版：界面照 my-agent，工作区类比Agent、工作流类比对话）。
 // 两屏：
-//   /                 车间总览（照委员会控制台：数字卡 + 搜索 + 方框网格 + 最近运行）
-//   /w/<车间>/p/<工序>  车间页：侧栏列工序，中栏是这条工序的运行记录（一次运行＝一段对话）
+//   /                 工作区总览（照my-agent 控制台：数字卡 + 搜索 + 方框网格 + 最近运行）
+//   /w/<工作区>/p/<工作流>  工作区页：侧栏列工作流，中栏是这条工作流的运行记录（一次运行＝一段对话）
 // DOM 与 CSS 类名沿用 my-agent（side、side-top、side-item、head、crumb、turn、u-bubble、
-// steps、step、result、live、toast），视觉与委员页同一套；版面按车间的实际结构写。
+// steps、step、result、live、toast），视觉与Agent 页同一套；版面按工作区的实际结构写。
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const el = (tag, className, text) => {
@@ -51,13 +51,13 @@ let progId = '';
 let timer = null;
 let painting = false;
 let liveOn = false;
-let pinnedRun = '';    // 从「最近运行」点进来的那一次：留在列表里并高亮，直到换工序
+let pinnedRun = '';    // 从「最近运行」点进来的那一次：留在列表里并高亮，直到换工作流
 let scrollToRun = false; // 只滚一次；后面的自动刷新不要反复把人拽回同一条
 
 /* 运行记录缓存：一次运行的状态/摘要不重复请求；SSE 报「这条跑完了」时只作废它那一条。 */
 const runCache = new Map();
 let transcriptRuns = [];
-const drafts = new Map();     // progId → { mode, values, json }：切工序不丢正在填的输入
+const drafts = new Map();     // progId → { mode, values, json }：切工作流不丢正在填的输入
 let isComposing = false;
 
 /* ---------------- 小工具 ---------------- */
@@ -185,7 +185,7 @@ function showPage(frameMode) {
   if (framePage) framePage.hidden = !frameMode;
 }
 
-/* ---------------- 车间总览 ---------------- */
+/* ---------------- 工作区总览 ---------------- */
 
 function sameDay(iso) {
   const date = new Date(iso ?? '');
@@ -194,7 +194,7 @@ function sameDay(iso) {
   return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
 }
 
-// 面板进程可能是旧版（/api/console 返回的是工序数量而不是数组）：
+// 面板进程可能是旧版（/api/console 返回的是工作流数量而不是数组）：
 // 前端不能因此整页崩，读到什么就按什么画。
 function programsOf(ws) {
   return Array.isArray(ws?.programs) ? ws.programs : [];
@@ -207,8 +207,8 @@ function renderStats() {
   const running = consoleData.today?.running ?? 0;
   const failed = consoleData.today?.failed ?? 0;
   box.innerHTML = `
-    <div class="stat"><div class="n">${workshops.length}</div><div class="l">车间</div></div>
-    <div class="stat"><div class="n">${programCount}</div><div class="l">工序</div></div>
+    <div class="stat"><div class="n">${workshops.length}</div><div class="l">工作区</div></div>
+    <div class="stat"><div class="n">${programCount}</div><div class="l">工作流</div></div>
     <div class="stat${running ? ' ok' : ''}"><div class="n">${consoleData.today?.runs ?? 0}</div><div class="l">今日运行${running ? `（${running} 在跑）` : ''}</div></div>
     <div class="stat${failed ? ' bad' : ''}"><div class="n">${failed}</div><div class="l">今日失败</div></div>`;
 }
@@ -218,20 +218,20 @@ function renderCards() {
   if (!grid) return;
   grid.innerHTML = '';
   const hint = $('wsHint');
-  if (hint) hint.textContent = `${workshops.length} 个车间 · 点方框进入`;
+  if (hint) hint.textContent = `${workshops.length} 个工作区 · 点方框进入`;
   if (!workshops.length) {
     const empty = el('div', 'empty-note');
-    empty.append(document.createTextNode('没有找到车间。一个车间＝一个有 .my-workshop 目录（或 data/runs、programs/）的项目目录。'));
+    empty.append(document.createTextNode('没有找到工作区。一个工作区＝一个有 .agent-toolkit 目录（或 data/runs、programs/）的项目目录。'));
     if (scanInfo && !scanInfo.single) {
       empty.append(el('div', 'hint', `当前扫描根：${(scanInfo.roots ?? []).join('、')}（往下 ${scanInfo.depth ?? 3} 层）`));
-      empty.append(el('div', 'hint', '要加入别的目录：设环境变量 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点「刷新」。'));
+      empty.append(el('div', 'hint', '要加入别的目录：设环境变量 AGENT_TOOLKIT_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点「刷新」。'));
     }
     grid.append(empty);
     return;
   }
   for (const ws of workshops) {
     const programs = programsOf(ws);
-    // 卡片用 div + role：里面要放可点的工序 chip，button 里嵌 button 是无效结构。
+    // 卡片用 div + role：里面要放可点的工作流 chip，button 里嵌 button 是无效结构。
     const card = el('div', 'member-card');
     card.dataset.ws = ws.id;
     card.tabIndex = 0;
@@ -257,7 +257,7 @@ function renderCards() {
     if (programs.length > 3) tagLine.append(el('span', 'chip more', `+${programs.length - 3}`));
     const rows = el('div', 'rows');
     const row = el('div', 'row');
-    row.append(el('span', '', `工序 ${programs.length} 条 · 运行 ${ws.runs ?? 0} 次`),
+    row.append(el('span', '', `工作流 ${programs.length} 条 · 运行 ${ws.runs ?? 0} 次`),
       el('span', '', ws.lastAt ? `最近 ${fmtRel(ws.lastAt)}` : '没有记录'));
     rows.append(row);
 
@@ -278,7 +278,7 @@ function renderFeed() {
   box.innerHTML = '';
   const recent = consoleData.recent ?? [];
   if (!recent.length) {
-    box.append(el('div', 'empty-note', '还没有任何运行记录。挑一个车间进去跑一次。'));
+    box.append(el('div', 'empty-note', '还没有任何运行记录。挑一个工作区进去跑一次。'));
     return;
   }
   for (const run of recent) {
@@ -286,7 +286,7 @@ function renderFeed() {
     item.type = 'button';
     item.append(el('span', 'who', run.wsName ?? run.ws));
     const what = el('span', 'what');
-    what.append(el('span', `pid${run.programId ? '' : ' muted'}`, run.programId ?? '（内联工序）'));
+    what.append(el('span', `pid${run.programId ? '' : ' muted'}`, run.programId ?? '（内联工作流）'));
     what.append(el('span', 'sp', '·'), el('span', `dot ${statusDot(run.status)}`), el('span', '', statusText(run.status)));
     what.append(el('span', 'sp', '·'), el('span', '', `${run.steps} 步`));
     item.append(what, el('span', 'when', fmtRel(run.startedAt)));
@@ -307,7 +307,7 @@ function renderRuntime() {
   };
   const totalRuns = workshops.reduce((sum, ws) => sum + (ws.runs ?? 0), 0);
   item('面板', location.host);
-  item('车间', `${workshops.length} 个 · ${totalRuns} 次运行`);
+  item('工作区', `${workshops.length} 个 · ${totalRuns} 次运行`);
   item('今日', `${consoleData.today?.runs ?? 0} 次运行`);
   item('今日失败', `${consoleData.today?.failed ?? 0} 次`);
   box.append(grid);
@@ -315,23 +315,23 @@ function renderRuntime() {
   // 扫描范围要说清楚：默认只扫仓库自身与桌面，不是「整块盘」。想加目录得改配置。
   const note = el('div', 'note');
   if (scanInfo?.single) {
-    note.textContent = '单车间模式（启动时给了 --workshop）：只显示这一个车间，刷新也不会扩成全部。';
+    note.textContent = '单工作区模式（启动时给了 --workshop）：只显示这一个工作区，刷新也不会扩成全部。';
   } else if (scanInfo?.source === 'custom') {
-    note.textContent = '车间清单来自项目根的 workshops.json（手写清单优先于自动扫描）。';
+    note.textContent = '工作区清单来自项目根的 workshops.json（手写清单优先于自动扫描）。';
   } else if (scanInfo) {
     const roots = (scanInfo.roots ?? []).map((item) => String(item));
     note.textContent = `扫描根：${roots.join('、') || '（无）'} · 往下 ${scanInfo.depth ?? 3} 层`;
-    note.title = '默认只扫仓库自身与桌面。要加入别的目录：设环境变量 MY_WORKSHOP_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点刷新。';
+    note.title = '默认只扫仓库自身与桌面。要加入别的目录：设环境变量 AGENT_TOOLKIT_SCAN_ROOTS（分号分隔多个根），或在项目根写 workshops.json 列清单，然后点刷新。';
   }
   if (note.textContent) box.append(note);
   const errors = workshops.flatMap((ws) => (ws.programErrors ?? []).map((entry) => `${ws.name}/${entry.program}：${entry.error}`));
   if (errors.length) {
-    const warn = el('div', 'warn', `有 ${errors.length} 个工序装不上（改了程序文件但没通过校验）：${errors.slice(0, 3).join('；')}`);
+    const warn = el('div', 'warn', `有 ${errors.length} 个工作流装不上（改了程序文件但没通过校验）：${errors.slice(0, 3).join('；')}`);
     box.append(warn);
   }
 }
 
-/* 搜索：车间与工序都在一个索引里，车间名命中也要能搜到（上一版只搜工序，没有工序的车间永远搜不到）。 */
+/* 搜索：工作区与工作流都在一个索引里，工作区名命中也要能搜到（上一版只搜工作流，没有工作流的工作区永远搜不到）。 */
 function renderSearchHits(query) {
   const hits = $('searchHits');
   if (!hits) return;
@@ -341,10 +341,10 @@ function renderSearchHits(query) {
   const found = [];
   for (const ws of workshops) {
     const inWs = ws.name.toLowerCase().includes(q) || String(ws.path).toLowerCase().includes(q);
-    if (inWs) found.push({ kind: '车间', title: ws.name, sub: ws.path, path: `/w/${encodeURIComponent(ws.id)}` });
+    if (inWs) found.push({ kind: '工作区', title: ws.name, sub: ws.path, path: `/w/${encodeURIComponent(ws.id)}` });
     for (const program of programsOf(ws)) {
       if (program.id.toLowerCase().includes(q) || inWs) {
-        found.push({ kind: '工序', title: program.id, sub: `${ws.name} · ${program.steps} 步${program.source === 'archived' ? ' · 按存档' : ''}`, path: `/w/${encodeURIComponent(ws.id)}/p/${encodeURIComponent(program.id)}` });
+        found.push({ kind: '工作流', title: program.id, sub: `${ws.name} · ${program.steps} 步${program.source === 'archived' ? ' · 按存档' : ''}`, path: `/w/${encodeURIComponent(ws.id)}/p/${encodeURIComponent(program.id)}` });
       }
     }
   }
@@ -355,14 +355,14 @@ function renderSearchHits(query) {
     row.onclick = () => { $('search').value = ''; go(hit.path); };
     hits.append(row);
   }
-  if (!found.length) hits.append(el('div', 'empty-note', '没有匹配的车间或工序'));
+  if (!found.length) hits.append(el('div', 'empty-note', '没有匹配的工作区或工作流'));
   hits.classList.remove('hidden');
 }
 
 function wireConsole() {
   const refreshBtn = $('consoleRefresh');
   if (refreshBtn) {
-    // 刷新要真的重扫：请求带 recover=1&rescan=1，后端重新发现车间再回来；
+    // 刷新要真的重扫：请求带 recover=1&rescan=1，后端重新发现工作区再回来；
     // 按钮本身在等待期间变灰并改字，人一眼能看出「按到了、在扫」。
     refreshBtn.onclick = async () => {
       if (refreshBtn.disabled) return;
@@ -438,16 +438,16 @@ function renderSide() {
   const installed = programs.filter((program) => program.source === 'installed').length;
   const archived = programs.length - installed;
   const label = el('div', 'side-label');
-  label.append(el('span', '', '工序'), el('span', 'n', String(programs.length)));
+  label.append(el('span', '', '工作流'), el('span', 'n', String(programs.length)));
   const add = el('button', 'side-add', '＋ 新建');
   add.type = 'button';
-  add.title = '新建一条工序（写到这个车间的 programs/ 下）';
+  add.title = '新建一条工作流（写到这个工作区的 programs/ 下）';
   add.onclick = () => programModal();
   label.append(add);
   side.append(label);
 
   const list = el('div', 'side-list');
-  if (!programs.length) list.append(el('div', 'empty-note', '这个车间还没有工序'));
+  if (!programs.length) list.append(el('div', 'empty-note', '这个工作区还没有工作流'));
   for (const program of programs) {
     const row = el('div', `side-item${program.id === progId ? ' on' : ''}`);
     row.dataset.pid = program.id;
@@ -463,13 +463,13 @@ function renderSide() {
     if (program.last) row.append(el('span', `dot ${statusDot(program.last.status)}`));
     const more = el('button', 'more', '⋯');
     more.type = 'button';
-    more.title = '更多：跑一次（不带输入）、复制工序 id';
+    more.title = '更多：跑一次（不带输入）、复制工作流 id';
     more.onclick = (event) => {
       event.stopPropagation();
       itemMenu(more, [
         ['跑一次（不带输入）', () => runEmpty(program.id)],
-        ['复制工序 id', () => copyText(program.id, '工序 id 已复制')],
-        ...(program.source === 'installed' ? [['归档工序', () => archiveProgram(program.id)]] : []),
+        ['复制工作流 id', () => copyText(program.id, '工作流 id 已复制')],
+        ...(program.source === 'installed' ? [['归档工作流', () => archiveProgram(program.id)]] : []),
       ]);
     };
     row.append(more);
@@ -488,14 +488,14 @@ function renderSide() {
   side.append(list);
 
   const foot = el('div', 'side-foot');
-  foot.append(el('div', '', `${installed} 条工装${archived ? ` · ${archived} 条存档` : ''} · ${overview?.runs?.length ?? 0} 次运行`));
+  foot.append(el('div', '', `${installed} 条Workflow${archived ? ` · ${archived} 条存档` : ''} · ${overview?.runs?.length ?? 0} 次运行`));
   const root = el('div', 'mono', overview?.workshop?.dataRoot ?? '');
   root.title = overview?.workshop?.dataRoot ?? '';
   foot.append(root);
   side.append(foot);
 }
 
-/* ---------------- 工序与车间操作 ---------------- */
+/* ---------------- 工作流与工作区操作 ---------------- */
 
 function modal(title, bodyNodes, actions, { guard } = {}) {
   const mask = el('div', 'modal-mask');
@@ -548,7 +548,7 @@ const PROGRAM_EXAMPLE = [
 ];
 
 function programModal() {
-  const id = field('工序 id', '', { placeholder: '例如 pelican-draw，会写成 programs/<id>/' });
+  const id = field('工作流 id', '', { placeholder: '例如 pelican-draw，会写成 programs/<id>/' });
   const title = field('标题（可选）', '', { placeholder: '给人看的名字' });
   const steps = field('步骤（JSON 数组；保存时自动校验）', JSON.stringify(PROGRAM_EXAMPLE[0], null, 2), { multiline: true });
 
@@ -582,10 +582,10 @@ function programModal() {
 
   const dirty = () => {
     const typed = id.input.value.trim() !== '' || title.input.value.trim() !== '' || steps.input.value.trim() !== JSON.stringify(PROGRAM_EXAMPLE[0], null, 2).trim();
-    if (typed && !confirm('工序还没创建，关掉就没了。确定关闭？')) return false;
+    if (typed && !confirm('工作流还没创建，关掉就没了。确定关闭？')) return false;
     return true;
   };
-  modal('新建工序', [id.wrap, title.wrap, steps.wrap, help, errBox], [
+  modal('新建工作流', [id.wrap, title.wrap, steps.wrap, help, errBox], [
     ['取消', (mask) => { if (dirty()) mask.remove(); }],
     ['创建', async (mask, button) => {
       errBox.classList.add('hidden');
@@ -619,7 +619,7 @@ function programModal() {
 }
 
 async function archiveProgram(programId) {
-  if (!confirm(`归档工序「${programId}」？\n\n目录会移到 programs/_archived/ 下，运行存档不受影响。`)) return;
+  if (!confirm(`归档工作流「${programId}」？\n\n目录会移到工作流目录的 _archived/ 下，运行存档不受影响。`)) return;
   try {
     const out = await postJson(`/api/w/${encodeURIComponent(wsId)}/program/${encodeURIComponent(programId)}/archive`, {});
     toast(`已归档到 ${out.archivedTo}`);
@@ -639,16 +639,16 @@ async function settingsModal() {
     return;
   }
   const info = el('div', 'modal-note');
-  info.textContent = `车间 ${data.name} · ${data.path} · 程序目录 ${data.programsDir}`;
+  info.textContent = `工作区 ${data.name} · ${data.path} · 程序目录 ${data.programsDir}`;
   const roots = field('读根（一行一个目录；留空表示不额外限制）', (data.readRoots ?? []).join(String.fromCharCode(10)), { multiline: true });
-  modal('车间设置', [info, roots.wrap], [
+  modal('工作区设置', [info, roots.wrap], [
     ['取消', (mask) => mask.remove()],
     ['保存', async (mask, button) => {
       button.disabled = true;
       try {
         await postJson(`/api/w/${encodeURIComponent(wsId)}/settings`, { readRoots: roots.input.value.split(String.fromCharCode(10)).map((item) => item.trim()).filter(Boolean) });
         mask.remove();
-        toast('已保存车间设置');
+        toast('已保存工作区设置');
         await refresh({ hard: false });
       } catch (error) {
         toast(`保存失败：${error.message}`);
@@ -670,20 +670,20 @@ function renderHead() {
   const wsName = overview?.workshop?.name ?? wsId;
   const crumbWs = el('span', 'crumb', wsName);
   crumbWs.title = overview?.workshop?.path ?? '';
-  const crumbPid = el('span', 'crumb now pid', progId || '工序');
+  const crumbPid = el('span', 'crumb now pid', progId || '工作流');
   crumbPid.title = progId;
   titles.append(back, el('span', 'sep', '/'), crumbWs, el('span', 'sep', '/'), crumbPid);
   head.append(titles);
 
   const acts = el('div', 'acts');
   const menu = el('button', 'menu-btn', '☰');
-  menu.title = '工序列表';
+  menu.title = '工作流列表';
   menu.onclick = () => toggleDrawer();
   const settingsBtn = el('button', 'pill', '设置');
-  settingsBtn.title = '车间设置：路径、读根';
+  settingsBtn.title = '工作区设置：路径、读根';
   settingsBtn.onclick = () => settingsModal();
   const refreshBtn = el('button', 'pill', '刷新');
-  refreshBtn.title = '重扫目录、重装工序表，并补上进程已消失的运行';
+  refreshBtn.title = '重扫目录、重装工作流表，并补上进程已消失的运行';
   refreshBtn.onclick = () => refresh({ hard: true });
   acts.append(menu, settingsBtn, refreshBtn);
   head.append(acts);
@@ -732,7 +732,7 @@ function renderLive() {
     const last = entry?.last ?? null;
     row1.append(el('span', `dot ${last ? statusDot(last.status) : 'idle'}`));
     const txt = el('span', 'txt');
-    txt.append(el('b', '', progId || '（未选工序）'));
+    txt.append(el('b', '', progId || '（未选工作流）'));
     if (last) {
       txt.append(document.createTextNode(` · 最近一次${statusText(last.status)} ${fmtRel(last.startedAt)}`));
     } else if (progId) {
@@ -988,7 +988,7 @@ function deliverRow(steps) {
   if (!deliver) return null;
   const row = el('div', 'deliver');
   const isStaging = deliver.capability === 'write-file' && deliver.output.root === undefined;
-  const label = deliver.output.root === 'workshop' ? '交付到车间' : isStaging ? '暂存文件（还没交付）' : '交付文件';
+  const label = deliver.output.root === 'workshop' ? '交付到工作区' : isStaging ? '暂存文件（还没交付）' : '交付文件';
   row.append(el('span', 'k', label));
   const value = el('span', 'v', deliver.output.path);
   value.title = deliver.output.path;
@@ -1132,7 +1132,7 @@ async function paintTranscript() {
   if (!overview) return;
 
   if (!programDetail) {
-    box.append(emptyTranscript('这个车间还没有工序。在车间目录里建 programs/<工序 id>/（manifest.json + program.json）就会出现在左边。', '还没有工序'));
+    box.append(emptyTranscript('这个工作区还没有工作流。在工作区目录里建 programs/<工作流 id>/（manifest.json + program.json）就会出现在左边。', '还没有工作流'));
     transcriptRuns = [];
     return;
   }
@@ -1155,7 +1155,7 @@ async function paintTranscript() {
     const count = programDetail.inputs?.length ?? 0;
     const message = count
       ? '在下面的输入区填好，点右边的圆键就跑一次；跑完记录会按时间排在下面。'
-      : '这条工序不用输入，点右边的圆键就能跑一次；跑完记录会按时间排在下面。';
+      : '这条工作流不用输入，点右边的圆键就能跑一次；跑完记录会按时间排在下面。';
     box.append(emptyTranscript(message, `「${progId}」还没有跑过`));
     return;
   }
@@ -1334,7 +1334,7 @@ function renderInputs(force = false) {
   if (!fields || !headBox) return;
   const detail = programDetail;
   const draft = detail ? draftOf() : null;
-  // 刷新是每几百毫秒一次的：同一工序、同一模式就别重建输入区，否则正在打字的
+  // 刷新是每几百毫秒一次的：同一工作流、同一模式就别重建输入区，否则正在打字的
   // 输入框会被换掉，光标和内容都没了。
   const sig = `${wsId}|${progId}|${draft?.mode ?? '-'}|${(detail?.inputs ?? []).map((item) => `${item.key}:${item.type}`).join(',')}|${detail?.source ?? ''}`;
   if (!force && sig === inputSig && fields.childElementCount) return;
@@ -1342,14 +1342,14 @@ function renderInputs(force = false) {
   fields.innerHTML = '';
   headBox.innerHTML = '';
   if (!detail) {
-    fields.append(el('div', 'field-note', '左边选一条工序，这里会出现它的输入。'));
+    fields.append(el('div', 'field-note', '左边选一条工作流，这里会出现它的输入。'));
     return;
   }
 
   const pid = el('span', 'pid', detail.id);
   headBox.append(pid);
   if (detail.degraded) {
-    const warn = el('span', 'need', '读不到工序的输入清单：面板进程是旧版，关窗再双击一次快捷方式就好（现在只能整段写 JSON）');
+    const warn = el('span', 'need', '读不到工作流的输入清单：面板进程是旧版，关窗再双击一次快捷方式就好（现在只能整段写 JSON）');
     headBox.append(warn);
     const area = el('textarea', 'json-editor');
     area.value = draft.json;
@@ -1362,7 +1362,7 @@ function renderInputs(force = false) {
     fields.append(area);
     const note = el('div', 'field-note', Object.keys(detail.lastInput ?? {}).length
       ? `上次输入：${short(JSON.stringify(detail.lastInput), 120)}`
-      : '这条工序还没有跑过');
+      : '这条工作流还没有跑过');
     fields.append(note);
     return;
   }
@@ -1372,7 +1372,7 @@ function renderInputs(force = false) {
     const value = draft.values[item.key];
     return value !== undefined && String(value).trim() !== '';
   }).length;
-  if (!inputs.length) need.textContent = '这条工序不需要输入';
+  if (!inputs.length) need.textContent = '这条工作流不需要输入';
   else if (draft.mode === 'json') need.textContent = `需要 ${inputs.length} 个输入 · JSON`;
   else need.textContent = `需要 ${inputs.length} 个输入${filled ? ` · 已填 ${filled}` : ''}`;
   if (detail.source === 'archived') need.textContent += ' · 按存档运行';
@@ -1385,12 +1385,12 @@ function renderInputs(force = false) {
     headBox.append(toggle);
   } else if (inputs.length) {
     const badge = el('span', 'pill on', 'JSON');
-    badge.title = '这条工序的输入有嵌套字段（例如 $input.limit.total），只能用 JSON 写';
+    badge.title = '这条工作流的输入有嵌套字段（例如 $input.limit.total），只能用 JSON 写';
     headBox.append(badge);
   }
 
   if (!inputs.length) {
-    fields.append(el('div', 'field-note', `这条工序直接跑就行：${detail.steps.map((step) => step.id).join(' → ')}`));
+    fields.append(el('div', 'field-note', `这条工作流直接跑就行：${detail.steps.map((step) => step.id).join(' → ')}`));
     return;
   }
 
@@ -1524,7 +1524,7 @@ function renderComposer({ forceInputs = false } = {}) {
     if (inputs.length || programDetail.degraded) {
       const fill = el('button', 'pill', '沿用上次输入');
       fill.disabled = !hasLast;
-      fill.title = hasLast ? '把上次运行的输入填进来' : '这条工序还没有跑过';
+      fill.title = hasLast ? '把上次运行的输入填进来' : '这条工作流还没有跑过';
       fill.onclick = () => fillFromLast();
       const clear = el('button', 'pill', '清空');
       clear.onclick = () => clearDraft();
@@ -1541,7 +1541,7 @@ function renderComposer({ forceInputs = false } = {}) {
       left.append(hint);
     }
   } else if (running) {
-    left.append(el('span', 'hint', `这条工序正在跑（${running.runId}）`));
+    left.append(el('span', 'hint', `这条工作流正在跑（${running.runId}）`));
   }
 
   if (running) {
@@ -1555,7 +1555,7 @@ function renderComposer({ forceInputs = false } = {}) {
   } else {
     const send = el('button', 'send');
     send.id = 'runBtn';
-    send.title = '运行这条工序';
+    send.title = '运行这条工作流';
     send.setAttribute('aria-label', '运行');
     send.append(iconArrow());
     send.disabled = !wsId || !progId || Boolean(programDetail?.previewError);
@@ -1565,8 +1565,8 @@ function renderComposer({ forceInputs = false } = {}) {
 }
 
 /**
- * 输入卡下面那行：只留「这道工序有多大代价」的三个关键数（步数 / 模型调用 / 写盘），
- * 外加真正需要注意的警告（未验收就交付、工序有问题）。
+ * 输入卡下面那行：只留「这道工作流有多大代价」的三个关键数（步数 / 模型调用 / 写盘），
+ * 外加真正需要注意的警告（未验收就交付、工作流有问题）。
  * 输入字段数、产物字段、运行次数、最近状态、存档来源都收进 title——要查的时候悬停就有，
  * 不该和输入框抢视线。
  */
@@ -1574,7 +1574,7 @@ function renderUsage() {
   const node = $('cusage');
   if (!node) return;
   if (!programDetail) {
-    node.textContent = '选一条工序后，这里会写它的规模与最近一次运行';
+    node.textContent = '选一条工作流后，这里会写它的规模与最近一次运行';
     node.title = '';
     node.classList.remove('on', 'bad');
     return;
@@ -1592,11 +1592,11 @@ function renderUsage() {
   }
   if ((preview?.commits ?? []).length) bits.push(`交付 ${preview.commits.length} 步`);
   if ((preview?.warnings ?? []).some((item) => item.code === 'COMMIT_BEFORE_VERIFY')) bits.push('未验收就交付');
-  if (programDetail.previewError) bits.push('工序有问题，先修');
+  if (programDetail.previewError) bits.push('工作流有问题，先修');
   node.textContent = bits.join(' · ');
 
   const detail = [
-    `工序 ${programDetail.id}`,
+    `工作流 ${programDetail.id}`,
     `${programDetail.steps.length} 步 · ${inputCount ? `${inputCount} 个输入` : '不用输入'}`,
   ];
   if ((preview?.outputFields ?? []).length) detail.push(`产物字段：${preview.outputFields.join('、')}`);
@@ -1614,7 +1614,7 @@ function renderUsage() {
 
 function currentInput() {
   const draft = programDetail ? draftOf() : null;
-  if (!programDetail) throw new Error('先选一条工序');
+  if (!programDetail) throw new Error('先选一条工作流');
   if (!(programDetail.inputs ?? []).length) return {};
   if (draft.mode === 'json') {
     const raw = (draft.json ?? '').trim();
@@ -1632,7 +1632,7 @@ function currentInput() {
 }
 
 async function submitRun() {
-  if (!wsId || !progId) return toast('先选车间与工序');
+  if (!wsId || !progId) return toast('先选工作区与工作流');
   const missing = missingRequired();
   if (missing.length) {
     const draft = draftOf();
@@ -1743,7 +1743,7 @@ async function refresh({ forceScroll = false, hard = false, announce = false } =
       if (announce && boot.scan) {
         const added = boot.scan.added ?? [];
         const removed = boot.scan.removed ?? [];
-        const bits = [`已重扫：${boot.scan.total ?? workshops.length} 个车间`];
+        const bits = [`已重扫：${boot.scan.total ?? workshops.length} 个工作区`];
         if (added.length) bits.push(`新增 ${added.slice(0, 3).map((item) => item.name ?? item.id).join('、')}${added.length > 3 ? ` 等 ${added.length} 个` : ''}`);
         if (removed.length) bits.push(`少了 ${removed.length} 个`);
         if (!added.length && !removed.length) bits.push('没有变化');
@@ -1755,7 +1755,7 @@ async function refresh({ forceScroll = false, hard = false, announce = false } =
       overview = null;
       programDetail = null;
       showPage(false);
-      document.title = '工作区控制台 · my-workshop';
+      document.title = '工作区控制台 · agent-toolkit';
       renderStats();
       renderCards();
       renderFeed();
@@ -1800,7 +1800,7 @@ async function refresh({ forceScroll = false, hard = false, announce = false } =
     for (const runId of [...runCache.keys()]) if (!keep.has(runId)) runCache.delete(runId);
 
     showPage(true);
-    document.title = `${overview.workshop?.name ?? wsId} · ${progId || '工序'} · my-workshop`;
+    document.title = `${overview.workshop?.name ?? wsId} · ${progId || '工作流'} · agent-toolkit`;
     renderSide();
     renderHead();
     renderLive();
@@ -1853,7 +1853,7 @@ function initResizer() {
   const handle = $('handle');
   const frame = $('framePage');
   if (!handle || !frame) return;
-  const KEY = 'my-workshop.side-w';
+  const KEY = 'agent-toolkit.side-w';
   const MIN = 208;
   const MAX = 420;
   const DEFAULT = 280;
@@ -1979,7 +1979,7 @@ function connectLive() {
     if (data.runId) runCache.delete(data.runId);
     if (wsId && data.ws && data.ws !== wsId) return;
     if (wsId && data.runId) {
-      // 别的工序在跑就别刷当前页：整页重绘一次不便宜，也没人看别处的进度
+      // 别的工作流在跑就别刷当前页：整页重绘一次不便宜，也没人看别处的进度
       const run = (overview?.runs ?? []).find((item) => item.runId === data.runId);
       if (run && run.programId && run.programId !== progId) return;
     }

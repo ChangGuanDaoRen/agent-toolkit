@@ -3,12 +3,13 @@
 //
 // 读取顺序（后者覆盖前者）：
 //   1. <仓库>/config.json                 项目级（已在 .gitignore，发布版不带）
-//   2. <车间>/.my-workshop/config.json     车间级覆盖（设了 MY_WORKSHOP_WORKSHOP_DIR 才有）
+//   2. <工作区>/.my-workshop/config.json     工作区级覆盖（设了 MY_WORKSHOP_WORKSHOP_DIR 才有）
 //   3. 环境变量 MY_WORKSHOP_LLM_*          最高优先级
 // 设了 MY_WORKSHOP_CONFIG 时只用它一个文件（测试、CI、多环境固定配置用），不再叠加上面的。
 // 文件形状：
 //   { "llm": { "baseUrl": "...", "url": "...", "model": "...", "key": "..." } }
 // url 是完整端点；baseUrl 只给前缀，自动补 /chat/completions。url 优先。
+import { getEnv } from './env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,29 +28,36 @@ function readJson(file) {
 
 /** 按优先级列出会被读取的配置文件（不检查存在性）。设了 MY_WORKSHOP_CONFIG 时只认它。 */
 export function configFiles() {
-  const explicit = process.env.MY_WORKSHOP_CONFIG;
+  const explicit = getEnv('CONFIG');
   if (explicit) return [path.resolve(explicit)];
   const files = [PROJECT_CONFIG];
-  const workshop = process.env.MY_WORKSHOP_WORKSHOP_DIR;
-  if (workshop) files.push(path.join(path.resolve(workshop), '.my-workshop', 'config.json'));
+  const workshop = getEnv('WORKSHOP_DIR');
+  if (workshop) {
+    const root = path.resolve(workshop);
+    // 新目录优先、旧目录兜底：两个都读（后者覆盖前者会让旧目录赢，所以只把存在的放进去）
+    const legacy = path.join(root, '.my-workshop', 'config.json');
+    const next = path.join(root, '.agent-toolkit', 'config.json');
+    if (fs.existsSync(legacy)) files.push(legacy);
+    if (fs.existsSync(next)) files.push(next);
+  }
   return files;
 }
 
 function envOverrides() {
   const env = {};
-  if (process.env.MY_WORKSHOP_LLM_URL) {
-    env.url = process.env.MY_WORKSHOP_LLM_URL;
+  if (getEnv('LLM_URL')) {
+    env.url = getEnv('LLM_URL');
     env.baseUrl = undefined; // 完整 url 与 baseUrl 只能活一个
-  } else if (process.env.MY_WORKSHOP_LLM_BASE_URL) {
-    env.baseUrl = process.env.MY_WORKSHOP_LLM_BASE_URL;
+  } else if (getEnv('LLM_BASE_URL')) {
+    env.baseUrl = getEnv('LLM_BASE_URL');
     env.url = undefined;
   }
-  if (process.env.MY_WORKSHOP_LLM_KEY) env.key = process.env.MY_WORKSHOP_LLM_KEY;
-  if (process.env.MY_WORKSHOP_LLM_MODEL) env.model = process.env.MY_WORKSHOP_LLM_MODEL;
-  // 由 my-agent 传进来的思考档位：委员选的是什么，工人就按什么发（不在这里重新猜厂商）
-  if (process.env.MY_WORKSHOP_LLM_THINKING) {
+  if (getEnv('LLM_KEY')) env.key = getEnv('LLM_KEY');
+  if (getEnv('LLM_MODEL')) env.model = getEnv('LLM_MODEL');
+  // 由 my-agent 传进来的思考档位：Agent选的是什么，能力就按什么发（不在这里重新猜厂商）
+  if (getEnv('LLM_THINKING')) {
     try {
-      const spec = JSON.parse(process.env.MY_WORKSHOP_LLM_THINKING);
+      const spec = JSON.parse(getEnv('LLM_THINKING'));
       if (spec && typeof spec === 'object') env.thinkingSpec = spec;
     } catch { /* 坏 JSON 当没给，不拦启动 */ }
   }

@@ -1,17 +1,18 @@
 // 能力 list-dir：只负责「发现文件」，不读内容（要内容用 read-file）。
-// 为什么要有它：read-file 需要已知路径。工序里想知道「工作区里有什么」「上次的产物还在不在」
-// 「这个目录里有没有同名目标」时，以前只能靠委员在对话里猜路径，猜错就白跑一次。
+// 为什么要有它：read-file 需要已知路径。工作流里想知道「工作区里有什么」「上次的产物还在不在」
+// 「这个目录里有没有同名目标」时，以前只能靠Agent在对话里猜路径，猜错就白跑一次。
 //
 // 边界：boundary=observe、writes=false、effect=fs。可读根与 read-file 完全一致
-// （车间根 + ctx.readRoots），越界一律拒；junction / symlink 用 realpath 展开后再判。
-// 结果必须有上限与分页：目录一大就把上下文撑满，而委员真正要的是「有什么」而不是全部路径。
+// （工作区根 + ctx.readRoots），越界一律拒；junction / symlink 用 realpath 展开后再判。
+// 结果必须有上限与分页：目录一大就把上下文撑满，而Agent真正要的是「有什么」而不是全部路径。
+import { getEnv } from '../core/env.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { isInside, realResolve } from '../core/paths.mjs';
 
 // 默认跳过的非业务目录：不显式要求就别进（node_modules 一动几千条）
-const DEFAULT_IGNORES = new Set(['.my-workshop', 'node_modules', '.git', '.svn', '.hg']);
+const DEFAULT_IGNORES = new Set(['.agent-toolkit', '.my-workshop', 'node_modules', '.git', '.svn', '.hg']);
 const MAX_ENTRIES = 2000; // 单次扫描的硬上限，防一次 huge 目录把内存与时间拖住
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 500; // 单页返回上限：再多就不是「看一眼」了
@@ -21,7 +22,7 @@ function readRootsOf(ctx) {
   const workshop = typeof ctx?.workshopDir === 'string' && ctx.workshopDir !== '' ? ctx.workshopDir : null;
   const extra = Array.isArray(ctx?.readRoots)
     ? ctx.readRoots
-    : String(process.env.MY_WORKSHOP_READ_ROOTS ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
+    : String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const roots = [];
   for (const item of [workshop, ...extra]) {
     if (!item) continue;
@@ -92,17 +93,17 @@ export async function run(input, ctx) {
   ctx?.signal?.throwIfAborted?.();
   const roots = readRootsOf(ctx);
   if (roots.length === 0) {
-    const err = new Error('LIST_NO_WORKSHOP（没有车间根；list-dir 只能在工作区内用，或先设 MY_WORKSHOP_READ_ROOTS）');
+    const err = new Error('LIST_NO_WORKSHOP（没有工作区根；list-dir 只能在工作区内用，或先设 AGENT_TOOLKIT_READ_ROOTS）');
     err.retryable = false;
     throw err;
   }
   const rawDir = typeof input?.dir === 'string' && input.dir !== '' ? input.dir : '.';
-  // 用第一个读根当相对路径基准：车间根是主要的「工作区」
+  // 用第一个读根当相对路径基准：工作区根是主要的「工作区」
   const baseDir = roots[0];
   const resolved = realResolve(rawDir, baseDir);
   const allowedRoot = roots.find((root) => isInside(resolved, root));
   if (!allowedRoot) {
-    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawDir}（list-dir 只能在工作区内；要放宽就设 MY_WORKSHOP_READ_ROOTS）`);
+    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawDir}（list-dir 只能在工作区内；要放宽就设 AGENT_TOOLKIT_READ_ROOTS）`);
     err.retryable = false;
     throw err;
   }
@@ -141,7 +142,7 @@ export async function run(input, ctx) {
   const filtered = pattern === ''
     ? entries
     : entries.filter((entry) => {
-      // 只对路径最后一段做匹配：委员问「有没有 report.pdf」，不该被上层目录名干扰
+      // 只对路径最后一段做匹配：Agent问「有没有 report.pdf」，不该被上层目录名干扰
       const name = entry.rel.split('/').at(-1);
       if (pattern.includes('*') || pattern.includes('?')) {
         const regex = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i');
@@ -191,13 +192,13 @@ export const contract = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      dir: { type: 'string', description: '要列的目录；相对路径以车间根为基准，默认 .（车间根）' },
+      dir: { type: 'string', description: '要列的目录；相对路径以工作区根为基准，默认 .（工作区根）' },
       depth: { type: 'integer', minimum: 0, maximum: MAX_DEPTH_CAP, description: '往下走几层：0 只列直接子项（默认），1 连下一层一起列，最多 8' },
       types: { type: 'string', enum: ['all', 'file', 'dir', 'symlink'], description: '只要哪一类；默认 all' },
       match: { type: 'string', description: '按文件名过滤：子串，或带 * ? 的通配符（如 *.pdf、report.?xt）' },
       limit: { type: 'integer', minimum: MIN_LIMIT, maximum: MAX_LIMIT, description: `单页最多返回几条，默认 100，上限 ${MAX_LIMIT}` },
       offset: { type: 'integer', minimum: 0, description: '分页起点；上一页给了 nextOffset 就把它传这里' },
-      includeIgnored: { type: 'boolean', description: 'true 时连 .my-workshop、node_modules、.git 一起列' },
+      includeIgnored: { type: 'boolean', description: 'true 时连 .agent-toolkit/.my-workshop、node_modules、.git 一起列' },
       includeHidden: { type: 'boolean', description: 'true 时列以 . 开头的文件与目录' },
     },
   },

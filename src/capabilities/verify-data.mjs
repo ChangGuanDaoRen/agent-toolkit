@@ -38,7 +38,7 @@ export async function run(input) {
   if (Number.isFinite(expect.minBytes)) add('minBytes', bytes !== null && bytes >= expect.minBytes, bytes, `>=${expect.minBytes}`);
   if (Number.isFinite(expect.maxBytes)) add('maxBytes', bytes !== null && bytes <= expect.maxBytes, bytes, `<=${expect.maxBytes}`);
 
-  // 字符数（写作类工序的常用判据）：中文一字不等于一字节，所以字节限额代替不了字数。
+  // 字符数（写作类工作流的常用判据）：中文一字不等于一字节，所以字节限额代替不了字数。
   // 用 Array.from 数码点，一个 emoji / 代理对算一个字。
   if (Number.isFinite(expect.minChars) || Number.isFinite(expect.maxChars)) {
     if (content === null) throw new Error('VERIFY_NEEDS_TEXT:minChars/maxChars 需要文本（给 text，或给能按 UTF-8 解码的 base64）');

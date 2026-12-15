@@ -89,7 +89,7 @@ test('不同路径的同名车间：id 不同、各自可访问；裸 slug 有�
 
   const ambiguous = await fetch(`${base}/api/w/dup/overview`);
   assert.equal(ambiguous.status, 404);
-  assert.match((await ambiguous.json()).error, /同名车间/);
+  assert.match((await ambiguous.json()).error, /同名工作区/);
 
   const missing = await fetch(`${base}/api/w/不存在的车间/overview`);
   assert.equal(missing.status, 404);
@@ -157,7 +157,7 @@ test('删掉一个重名车间后重扫：剩下那个恢复唯一 slug 访问�
   const ambiguousNow = await fetch(`${base}/api/w/dup/overview`);
   assert.equal(ambiguousNow.status, 404);
   const ambiguousBody = await ambiguousNow.json();
-  assert.match(ambiguousBody.error, /同名车间/, '有歧义时要说「同名车间」并给出可选 id');
+  assert.match(ambiguousBody.error, /同名工作区/, '有歧义时要说「同名车间」并给出可选 id');
   for (const ws of dupAgain) assert.match(ambiguousBody.error, new RegExp(ws.id), `错误里要列出 ${ws.id}`);
 
   // 删光重名目录（留一条）→ 歧义不残留
@@ -167,10 +167,10 @@ test('删掉一个重名车间后重扫：剩下那个恢复唯一 slug 访问�
   assert.equal(empty.workshops.filter((ws) => ws.name === 'dup').length, 0);
   const gone = await fetch(`${base}/api/w/dup/overview`);
   assert.equal(gone.status, 404);
-  // 歧义状态不能残留：这里必须说「没有这个车间」，而不是「有两个同名车间」
+  // 歧义状态不能残留：这里必须说「没有这个工作区」，而不是「有两个同名车间」
   const goneBody = await gone.json();
-  assert.match(goneBody.error, /没有这个车间/, `删光重名目录后不该再报同名歧义：${goneBody.error}`);
-  assert.doesNotMatch(goneBody.error, /同名车间/);
+  assert.match(goneBody.error, /没有这个工作区/, `删光重名目录后不该再报同名歧义：${goneBody.error}`);
+  assert.doesNotMatch(goneBody.error, /同名工作区/);
 });
 
 test('workshops.json 显式 id 重复：启动明确失败并指出冲突路径', async () => {

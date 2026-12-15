@@ -1,30 +1,74 @@
-// 中央注册表：函数（capability）与内置动作（builtin）各一张 Map，进程内单例。
-// 只负责存放与查找，不负责执行——执行在 runner.mjs。
+// Capability Registry（单一注册表）。
 //
-// 函数 = 会调模型的工人（提炼 / 成稿 / 作图 / 动画 / 验收），委员会挑它们组工序；
-// 内置动作 = 执行器的语法（读写 / 编解码 / 拼模板 / 切行 / 剥壳 / 结构校验），
-// 不占工人名额，不进函数清单，但工序里同样要写（否则数据交接不了）。
-import { checkDeclaration, hasBoundary } from './policy.mjs';
+// 重构前：函数（capability）与内置动作（builtin）是两张 Map，靠「是否调模型」分身份。
+// 重构后：只有一张 capabilities Map。所有可执行能力（native / llm / mcp）同表、同合同、同调用入口。
+//   - 规范 ID：领域化命名（filesystem.read_file / text.decode / generation.draft / mcp.<server>.<tool>）
+//   - 旧 ID：CAPABILITY_ALIASES 里的别名永久可查（旧 Workflow JSON 不用改）
+//   - registerBuiltin 只作为旧调用方的兼容别名保留，不再改变身份分类
+import { normalizeContract } from './contract.mjs';
 import { expandInstances } from './instances.mjs';
 
-const capabilities = new Map();
-const builtins = new Map();
+// 旧 ID → 规范 ID（唯一映射源）
+export const CAPABILITY_ALIASES = Object.freeze({
+  'read-file': 'filesystem.read_file',
+  'write-file': 'filesystem.write_file',
+  'list-dir': 'filesystem.list_directory',
+  'append-file': 'filesystem.append_file',
+  'move-path': 'filesystem.move_path',
+  'delete-path': 'filesystem.delete_path',
+  'restore-path': 'filesystem.restore_path',
+  'promote-file': 'filesystem.promote_file',
+  'decode-text': 'text.decode',
+  'encode-text': 'text.encode',
+  'replace-text': 'text.replace',
+  'merge-text': 'text.merge',
+  'slice-text': 'text.slice',
+  'diff-text': 'text.diff',
+  'strip-fence': 'text.strip_fence',
+  'split-lines': 'text.split_lines',
+  'fill-template': 'text.fill_template',
+  'json-get': 'data.json.get',
+  'json-set': 'data.json.set',
+  'csv-parse': 'data.csv.parse',
+  'csv-build': 'data.csv.build',
+  'array-transform': 'data.array.transform',
+  'verify-data': 'data.verify',
+  'verify-number': 'data.verify_number',
+  'extract-document': 'document.extract',
+  extract: 'generation.extract',
+  draft: 'generation.draft',
+  draw: 'generation.draw',
+  animate: 'generation.animate',
+  judge: 'generation.judge',
+});
+
+const ALIAS_TO_CANONICAL = new Map(Object.entries(CAPABILITY_ALIASES));
+const CANONICAL_TO_LEGACY = new Map();
+for (const [legacy, canonical] of ALIAS_TO_CANONICAL) {
+  if (!CANONICAL_TO_LEGACY.has(canonical)) CANONICAL_TO_LEGACY.set(canonical, []);
+  CANONICAL_TO_LEGACY.get(canonical).push(legacy);
+}
+
+const capabilities = new Map(); // canonical id -> record
 const programs = new Map();
 
-// 「标准能力」快照：service.mjs 把内置工人与动作都注册完之后调用 markStandard()。
-// 用途只有一个：判断一条程序能不能交给独立 worker 进程执行。
-// 标准能力在每个进程里都有（worker 进程 import service.mjs 就有），
-// 测试或临时进程注册的能力只活在当前进程，交给 worker 会 UNKNOWN_CAPABILITY。
+// 「标准能力」快照：service.mjs 把内置能力注册完之后调用 markStandard()。
+// 独立 worker 进程启动后拥有同样的标准能力；测试/临时进程注册的额外能力不在快照里。
 let standardDefs = null;
 
+export function canonicalCapabilityId(id) {
+  return ALIAS_TO_CANONICAL.get(id) ?? id;
+}
+
+export function legacyIdsOf(canonicalId) {
+  return [...(CANONICAL_TO_LEGACY.get(canonicalId) ?? [])];
+}
+
 export function markStandard() {
-  standardDefs = new Map();
-  for (const [id, def] of capabilities) standardDefs.set(id, def);
-  for (const [id, def] of builtins) standardDefs.set(id, def);
+  standardDefs = new Map(capabilities);
   return standardDefs.size;
 }
 
-/** 这个能力是不是标准能力（按对象身份认脸：同 id 被测试覆盖过也算非标准）。 */
 export function isStandardCapability(id) {
   if (!standardDefs) return false;
   let def = null;
@@ -33,68 +77,100 @@ export function isStandardCapability(id) {
   } catch {
     return false;
   }
-  return standardDefs.get(id) === def;
+  return standardDefs.get(def.id) === def;
 }
 
-// boundary 只有五种合法取值：
-//   observe 观察 / transform 纯变换 / produce 产出（可写暂存区）/ verify 校验 / commit 落盘（可写输出区）
-// effect 只有三种：pure 纯计算 / fs 文件 / net 网络。白名单在 policy.mjs，这里只引用。
-
 /**
- * 注册一个能力。def 必须带 boundary、reversible、writes、effect，缺一样就抛合同错误；
- * boundary 与 writes / effect 对不上就抛 BOUNDARY_VIOLATION。
- * 返回真正入库的那条记录（避免调用方后续改动污染注册表）。
+ * 注册一个 Capability（native / llm / mcp 同表）。
+ * options.provider：'native' | 'llm' | 'mcp'（缺省读 def.provider.type，再缺省 native）
+ * options.exposure / effects / writeScope / idempotency / approval 可覆盖推导（写进合同）
  */
-export function registerCapability(id, def) {
-  const record = checkAndCopy(id, def);
-  capabilities.set(id, record);
+export function registerCapability(id, def, options = {}) {
+  const canonical = canonicalCapabilityId(id);
+  const record = normalizeContract(canonical, def, {
+    ...options,
+    legacyIds: legacyIdsOf(canonical),
+  });
+  capabilities.set(canonical, record);
   return record;
 }
 
-/**
- * 注册一个内置动作。校验规则与能力相同（它们同样要落盘、要守边界），
- * 区别只在身份：内置动作不进「工人表」，list 里单独列在 builtins 下。
- */
+/** 兼容别名：旧代码调 registerBuiltin 注册本地能力，落到同一张表。 */
 export function registerBuiltin(id, def) {
-  const record = checkAndCopy(id, def);
-  builtins.set(id, record);
-  return record;
+  return registerCapability(id, def, { provider: 'native' });
 }
 
-function checkAndCopy(id, def) {
-  if (!def || typeof def !== 'object' || Array.isArray(def)) {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:def');
-  }
-  if (def.boundary === undefined || def.boundary === null || def.boundary === '') {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:boundary');
-  }
-  if (!hasBoundary(def.boundary)) {
-    // 取值不在白名单里，等同于合同不合格
-    throw new Error(`CAPABILITY_CONTRACT_MISSING:boundary=${def.boundary}`);
-  }
-  if (typeof def.reversible !== 'boolean') {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:reversible');
-  }
-  if (typeof def.writes !== 'boolean') {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:writes');
-  }
-  if (def.effect === undefined || def.effect === null || def.effect === '') {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:effect');
-  }
-  if (typeof def.run !== 'function') {
-    throw new Error('CAPABILITY_CONTRACT_MISSING:run');
-  }
-  // 声明与 boundary 规则必须自洽，否则不许入库
-  checkDeclaration(id, def.boundary, def.writes, def.effect);
-  if (def.timeoutMs !== undefined && !(Number.isInteger(def.timeoutMs) && def.timeoutMs > 0)) {
-    throw new Error(`CAPABILITY_CONTRACT_MISSING:timeoutMs=${def.timeoutMs}`);
-  }
-  return { ...def, id };
+/** 注销能力（MCP Server 禁用/断开时撤掉远程工具）。 */
+export function unregisterCapability(id) {
+  const canonical = canonicalCapabilityId(id);
+  return capabilities.delete(canonical);
+}
+
+export function hasCapability(id) {
+  return capabilities.has(canonicalCapabilityId(id));
+}
+
+export function getCapability(id) {
+  const found = capabilities.get(canonicalCapabilityId(id));
+  if (!found) throw new Error(`UNKNOWN_CAPABILITY:${id}`);
+  return found;
+}
+
+/** 兼容别名：旧代码按 builtin 查，也走同一张表。 */
+export function getBuiltin(id) {
+  const found = capabilities.get(canonicalCapabilityId(id));
+  if (!found) throw new Error(`UNKNOWN_BUILTIN:${id}`);
+  return found;
+}
+
+export function getExecutable(id) {
+  const found = capabilities.get(canonicalCapabilityId(id));
+  if (!found) throw new Error(`UNKNOWN_CAPABILITY:${id}`);
+  return found;
+}
+
+export function isFunction(id) {
+  const found = capabilities.get(canonicalCapabilityId(id));
+  return found?.provider?.type === 'llm';
+}
+
+export function listCapabilities() {
+  return [...capabilities.keys()];
+}
+
+export function listCanonicalCapabilities() {
+  return [...capabilities.keys()];
+}
+
+/** 旧 ID 列表（兼容视图）：每个规范 ID 的旧别名。 */
+export function listLegacyCapabilities() {
+  return [...capabilities.keys()].flatMap((id) => legacyIdsOf(id));
+}
+
+export function listByProvider(type) {
+  return [...capabilities.entries()].filter(([, def]) => def.provider?.type === type).map(([id]) => id);
+}
+
+/** 兼容视图：旧「内置动作」= native provider 的能力（返回旧 ID）。 */
+export function listBuiltins() {
+  return listByProvider('native').map((id) => legacyIdsOf(id)[0] ?? id);
+}
+
+/** 兼容视图：旧「函数」= llm provider 的能力（返回旧 ID）。 */
+export function listLlmCapabilities() {
+  return listByProvider('llm').map((id) => legacyIdsOf(id)[0] ?? id);
+}
+
+export function listPrograms() {
+  return [...programs.keys()];
+}
+
+export function clearPrograms() {
+  programs.clear();
 }
 
 /**
- * 校验并归一化一条程序：steps 非空、id 唯一、capability 已注册、input 是对象。
- * 文件程序与运行时提交的内联程序走同一套规则，避免两套入口两套坑。
+ * 校验并归一化一条 Workflow：steps 非空、id 唯一、capability 可解析（新旧 ID 都认）、input 是对象。
  * instances：步骤里写 use 时按它展开（不传就当空表，写了 use 会报 INSTANCE_NOT_FOUND）。
  */
 export function normalizeProgram(id, manifest, program, instances = {}) {
@@ -118,13 +194,12 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
     if (seen.has(step.id)) throw new Error(`PROGRAM_INVALID:${at}:步骤 id 重复 ${step.id}`);
     seen.add(step.id);
     if (typeof step.capability !== 'string' || step.capability === '') {
-      // 委员最常犯的错是把字段写成 action；直接把正确形状说出来，别让它去翻历史 run
       const hint = step.action !== undefined
-        ? '你写的是 action。每步的字段名是 capability，例如 {"id":"read","capability":"read-file","input":{...}}'
-        : '每步必须有 capability（函数或内置动作的 id，先用 list 查）';
+        ? '你写的是 action。每步的字段名是 capability，例如 {"id":"read","capability":"filesystem.read_file","input":{...}}'
+        : '每步必须有 capability（先用 capability_list 查可用的 id）';
       throw new Error(`PROGRAM_INVALID:${at}.capability: ${hint}`);
     }
-    // 未知能力在提交/加载时就拒绝，不要等到跑起来才发现（函数和内置动作都允许）
+    // 未知能力在提交/加载时就拒绝（旧 ID 通过别名解析）
     try {
       getExecutable(step.capability);
     } catch {
@@ -140,15 +215,12 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
       throw new Error(`PROGRAM_INVALID:${at}.input`);
     }
     // map 会对每个元素重复执行同一步骤：commit 重复就是覆盖成品，organize 重复就是再搬一次
-    // （目标被覆盖、源可能已经没了），两者都直接禁止。
     if (step.map !== undefined) {
       const executable = getExecutable(step.capability);
       if (executable.boundary === 'commit' || executable.boundary === 'organize') {
         throw new Error(`PROGRAM_INVALID:${at}.map：${step.capability} 是 ${executable.boundary}，不可重复执行，不能用 map`);
       }
     }
-    // concurrency 必须一起带下去：以前校验完就丢，runner 读 stepDef.concurrency 永远是 undefined，
-    // 步骤级并发设置静默退回默认 4。
     return {
       id: step.id,
       capability: step.capability,
@@ -161,62 +233,14 @@ export function normalizeProgram(id, manifest, program, instances = {}) {
   return { id, manifest: manifest ?? {}, steps };
 }
 
-/**
- * 注册一个程序。program 至少要有 steps 数组，形如
- * { steps: [{ id, capability, input }] }。
- */
 export function registerProgram(id, manifest, program, instances = {}) {
   const record = normalizeProgram(id, manifest, program, instances);
   programs.set(id, record);
   return record;
 }
 
-export function getCapability(id) {
-  const found = capabilities.get(id);
-  if (!found) throw new Error(`UNKNOWN_CAPABILITY:${id}`);
-  return found;
-}
-
-export function getBuiltin(id) {
-  const found = builtins.get(id);
-  if (!found) throw new Error(`UNKNOWN_BUILTIN:${id}`);
-  return found;
-}
-
-// 执行器用这个：函数优先，内置动作兜底。
-export function getExecutable(id) {
-  const found = capabilities.get(id) ?? builtins.get(id);
-  if (!found) throw new Error(`UNKNOWN_CAPABILITY:${id}`);
-  return found;
-}
-
-export function isFunction(id) {
-  return capabilities.has(id);
-}
-
 export function getProgram(id) {
   const found = programs.get(id);
   if (!found) throw new Error(`UNKNOWN_PROGRAM:${id}`);
   return found;
-}
-
-export function listCapabilities() {
-  return [...capabilities.keys()];
-}
-
-export function listBuiltins() {
-  return [...builtins.keys()];
-}
-
-export function listPrograms() {
-  return [...programs.keys()];
-}
-
-/**
- * 清空工序表，只清工序，不动能力表。
- * 面板一个进程要看多个车间，而 registry 是按 id 全局唯一的一张表；每处理一个车间就
- * 重新按「全局库 + 该车间 programs/」装载一次，才不会把 A 车间的同名工序当成 B 的。
- */
-export function clearPrograms() {
-  programs.clear();
 }

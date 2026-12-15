@@ -1,8 +1,8 @@
 /* my-workshop 面板样式（2026-12-13 第四版，一次收拾干净）。
- * 形状与尺寸沿用 my-agent 的委员页、委员会控制台：侧栏 280、头部 76、输入卡圆角 28、
+ * 形状与尺寸沿用 my-agent 的Agent 页、my-agent 控制台：侧栏 280、头部 76、输入卡圆角 28、
  * 内容列 clamp(680, 88%, 1160)、按钮 36、28。颜色 token 与 my-agent 的 shell.css 同源，
- * 所以两个面板看起来是一套东西；但这里的版面按车间的实际结构写：
- *   车间（目录）→ 工序（programs/）→ 运行（data/runs）→ 步骤（capability）
+ * 所以两个面板看起来是一套东西；但这里的版面按工作区的实际结构写：
+ *   工作区（目录）→ 工作流（programs/）→ 运行（data/runs）→ 步骤（capability）
  * 上一版是从 my-agent 整份 CSS 抄过来的，留下了大量本页没有的控件（附件、斜杠命令、
  * 计划开关、diff、灯箱……），还引用了这边没定义的 token（--shadow-card、--bad、
  * --accent-soft），结果卡片全是平的、状态点全是一个颜色。这一版只留本页真用到的。 */
@@ -89,7 +89,7 @@ button, input, select, textarea { font: inherit; }
 
 /* ---------------- 三栏骨架 ---------------- */
 
-/* hidden 属性必须压过 .frame 的 display:grid：否则车间页会在控制台下面露出一整块空白
+/* hidden 属性必须压过 .frame 的 display:grid：否则工作区页会在控制台下面露出一整块空白
    （2026-12-13：控制台页底部出现空白方块、点到隐藏的输入区）。 */
 #framePage[hidden], #consolePage[hidden] { display: none !important; }
 
@@ -935,7 +935,7 @@ button, input, select, textarea { font: inherit; }
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
   z-index: 90;
 }
-/* 车间页：提示条放在头部下方，别盖住输入卡（输入卡常驻底部） */
+/* 工作区页：提示条放在头部下方，别盖住输入卡（输入卡常驻底部） */
 #framePage:not([hidden]) ~ #toast { top: 104px; bottom: auto; }
 
 .menu-pop {
@@ -964,7 +964,7 @@ button, input, select, textarea { font: inherit; }
 .menu-pop button:hover { background: var(--hover); }
 .scrim { position: fixed; inset: 0; z-index: 35; background: rgba(15, 23, 42, 0.28); }
 
-/* ---------------- 车间总览 ---------------- */
+/* ---------------- 工作区总览 ---------------- */
 
 .overview { max-width: 1440px; margin: 0 auto; padding: 30px 28px 44px; }
 .overview-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 22px; }
@@ -1267,7 +1267,7 @@ button, input, select, textarea { font: inherit; }
   }
 }
 
-/* 侧栏「新建工序」与工序操作弹层（2026-12-13 恢复工序管理入口） */
+/* 侧栏「新建工作流」与工作流操作弹层（2026-12-13 恢复工作流管理入口） */
 .side-add {
   margin-left: auto;
   border: 0.5px solid var(--hair-3);

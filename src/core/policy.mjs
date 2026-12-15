@@ -8,7 +8,7 @@ const RULES = {
   transform: { canWrite: false },
   produce: { canWrite: true, onlyInside: 'stagingDir' },
   verify: { canWrite: false },
-  // 交付：默认落成品区；给了车间内路径时落车间（两者都算「交出去」，但都必须有明确根）
+  // 交付：默认落成品区；给了工作区内路径时落工作区（两者都算「交出去」，但都必须有明确根）
   commit: { canWrite: true, onlyInside: ['outputDir', 'workshopDir'] },
   // 整理：在工作区授权根内搬动 / 回收文件。
   //   - 只碰 workshopDir（不能碰 staging、不能碰 output）；
@@ -70,4 +70,75 @@ export function checkContext(id, boundary, writes, ctx) {
 /** 给能力用的：它被允许写的目录名（可能多个；observe/transform/verify 返回 null）。 */
 export function writableDirOf(boundary) {
   return RULES[boundary]?.onlyInside ?? null;
+}
+
+// ---------------- 统一 Capability 策略（2026-12-15 重构） ----------------
+
+/**
+ * 重试判定：看 idempotency（外部副作用是否安全重复），而不是只看异常。
+ *   idempotent       → 可重试（LLM 推理只多花一次调用，无外部副作用）
+ *   non_idempotent   → 不自动重试（commit / organize / 外部写）
+ *   unknown          → 不自动重试（MCP 未声明只读；先查询结果，不盲目重发）
+ */
+export function isRetryableCapability(capability) {
+  if (!capability) return false;
+  const idem = capability.idempotency;
+  if (idem === 'idempotent') return true;
+  if (idem === 'non_idempotent' || idem === 'unknown') return false;
+  return isRepeatable(capability.boundary);
+}
+
+/**
+ * approval 策略检查。只在「受控直接调用」时开启（ctx.enforceApproval === true）：
+ * Workflow 内部已由 boundary/checkContext 约束，MCP/CLI 直调能力才是需要人工确认的入口。
+ * approval=none 放行；required 需要 ctx.approved===true；
+ * policy 需要 ctx.approved===true，或 ctx.approvalPolicy(capability, ctx) 返回 {ok:true}。
+ */
+export function checkApproval(capability, ctx = {}) {
+  if (!ctx.enforceApproval) return;
+  const mode = capability.approval ?? 'none';
+  if (mode === 'none') return;
+  if (ctx.approved === true) return;
+  if (mode === 'policy' && typeof ctx.approvalPolicy === 'function') {
+    const verdict = ctx.approvalPolicy(capability, ctx);
+    if (verdict === true || verdict?.ok === true) return;
+    const err = new Error(`APPROVAL_DENIED:${capability.id}`);
+    err.code = 'APPROVAL_DENIED';
+    err.retryable = false;
+    throw err;
+  }
+  const err = new Error(`APPROVAL_REQUIRED:${capability.id}（approval=${mode}）`);
+  err.code = 'APPROVAL_REQUIRED';
+  err.retryable = false;
+  throw err;
+}
+
+/** exposure 检查：internal 永不外露；受控入口（requireDirect）只放 direct。 */
+export function checkExposure(capability, ctx = {}) {
+  const exposure = capability.exposure ?? 'direct';
+  if (exposure === 'internal' && ctx.internal !== true) {
+    const err = new Error(`CAPABILITY_NOT_EXPOSED:${capability.id}:internal`);
+    err.code = 'CAPABILITY_NOT_EXPOSED';
+    err.retryable = false;
+    throw err;
+  }
+  if (ctx.requireDirect === true && exposure !== 'direct') {
+    const err = new Error(`CAPABILITY_NOT_EXPOSED:${capability.id}:${exposure}`);
+    err.code = 'CAPABILITY_NOT_EXPOSED';
+    err.retryable = false;
+    throw err;
+  }
+}
+
+/** 统一声明校验：effects / writeScope / boundary 三者必须自洽。 */
+export function checkUnifiedDeclaration(capability) {
+  if (capability.writeScope === 'none' && capability.writes === true) {
+    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:writes=true 但 writeScope=none`);
+  }
+  if (capability.boundary === 'commit' && capability.writeScope !== 'run_output') {
+    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:commit 需要 writeScope=run_output`);
+  }
+  if (capability.boundary === 'organize' && capability.writeScope !== 'workspace') {
+    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:organize 需要 writeScope=workspace`);
+  }
 }

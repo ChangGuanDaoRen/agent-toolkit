@@ -55,7 +55,7 @@ export async function run(input, ctx) {
   let usage = result.usage;
 
   // 模型不数数：「篇幅上限」写在提示词里，实测仍会超（510 字 vs 上限 320）。
-  // 超了就带「上一稿 N 字」重写一次；只重试一次，还超就先把结果交回去，让工序末端的
+  // 超了就带「上一稿 N 字」重写一次；只重试一次，还超就先把结果交回去，让工作流末端的
   // verify-data（maxChars）去挡——不在函数里无限重试，也不替调用方隐瞒超限。
   const budget = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : null;
   if (budget !== null && Array.from(text).length > budget) {
