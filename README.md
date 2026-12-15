@@ -15,7 +15,7 @@
 
 ## 安装
 
-需要 Node.js 20 以上（本机实测 26.13）。唯一的运行时依赖是官方 MCP SDK `@modelcontextprotocol/sdk`。
+需要 Node.js 20 以上（本机实测 26.13）。运行时依赖是官方 MCP SDK v2 拆分包：`@modelcontextprotocol/client@2.5.0` 与 `@modelcontextprotocol/server@2.5.0`（精确锁版本，`package-lock.json` 一致）。
 
 ```bash
 npm install
@@ -39,10 +39,10 @@ node src/main.mjs workflow result <runId> [stepId]
 
 旧命令（`run` / `resume` / `inspect` / `cancel` / `recover` / `config` / `list`）仍然可用；旧 Capability ID 全部按别名解析。
 
-旧 `--workshop` 约定不变，只是默认目录变新：
+新主名是 `--workspace`（`--workshop`、`AGENT_TOOLKIT_WORKSHOP_DIR`、`workshopRoot()` 仍兼容）：
 
 ```bash
-node src/main.mjs --workshop C:/work/my-ws workflow run copy-file '{...}'
+node src/main.mjs --workspace C:/work/my-ws workflow run copy-file '{...}'
 # 数据根 = <ws>/.agent-toolkit（旧 .my-workshop 仍然可读）；工作流目录 = <ws>/workflows（旧 programs 兼容）
 ```
 
@@ -58,7 +58,7 @@ node src/main.mjs --workshop C:/work/my-ws workflow run copy-file '{...}'
 | `effects` | `pure` / `filesystem.read` / `filesystem.write` / `network` / `model.inference` / `external.read` / `external.write` | 参与执行策略与重试判断，不是展示标签 |
 | `writeScope` | `none` / `run_staging` / `run_output` / `workspace` | 写边界分类；真正的越界拦截仍由 `policy.mjs` + `paths.mjs` 在运行期做 |
 | `idempotency` | `idempotent` / `non_idempotent` / `unknown` | 决定失败后是否允许自动重试（`unknown` 不自动重试） |
-| `approval` | `none` / `required` / `policy` | 受控直接调用（MCP `capability_invoke`、CLI `capability invoke`）时检查；Workflow 内部由 boundary 约束 |
+| `approval` | `none` / `required` / `policy` | 直接调用与 Workflow 走同一套 `evaluatePolicy`；`approval!=none` 需要受信任运行环境注入的 Approval Provider（见「安全与审批」）；没有来源一律 fail closed |
 | `exposure` | `direct` / `workflow` / `internal` | `direct` 才默认出现在模型工具清单；`workflow` 只供 Workflow 使用（如 `text.encode`、`data.json.get`）；`internal` 永不外露 |
 | `timeoutMs` | 毫秒 | 单步超时（Workflow Runtime 与 Provider 都遵守） |
 | `inputSchema` / `outputSchema` | JSON Schema 子集 | 调用前/后统一校验（`src/core/validate.mjs`） |
@@ -126,9 +126,25 @@ Workflow Step → Capability Registry → Unified Invoke (src/providers/invoke.m
 - `enabled` 必须显式为 `true` 才会连接并注册工具（默认不启用）。
 - **配置里不存明文密钥**：敏感键（token / key / secret / password / authorization / cookie / credential）的值必须是 `{ "source": "env", "name": "ENV_NAME" }`，否则配置校验拒绝（`MCP_CONFIG_SECRET_INLINE`）；`env` 缺失报 `MCP_ENV_MISSING`。
 - Server ID 唯一（`/^[a-z0-9][a-z0-9_-]{0,40}$/`），工具注册为 `mcp.<server>.<tool>`。
-- 只读工具（`readOnlyHint:true` 且未声明非幂等）→ `effects=[network, external.read]`、`idempotency=idempotent`、`approval=none`；
-  写工具 → `effects=[network, external.write]`、`idempotency=unknown`、`approval=policy`（`destructiveHint:true` 时 `required`）。
-  **注解只是提示，不是权限系统**；最终策略由本工具决定。
+- **远程 Annotation 只是提示，不授予信任**。每个工具的 `trust / approval / idempotency / exposure` 来自本地配置的 `tools` 策略表：
+
+```json
+{
+  "servers": [{
+    "id": "gmail", "transport": "http", "url": "https://mcp.example.com/mcp", "enabled": true,
+    "tools": {
+      "search_messages": { "enabled": true, "trust": "read_only", "approval": "none", "idempotency": "idempotent", "exposure": "direct" },
+      "send_message": { "enabled": true, "trust": "external_write", "approval": "required", "idempotency": "non_idempotent" },
+      "delete_message": { "enabled": false }
+    }
+  }]
+}
+```
+
+- 未配置的工具默认 `trust=unknown`、`approval=required`、`idempotency=unknown`、`effects=[network, external.write]`（按潜在写处理）。
+- 给了 `tools` 表时未列出的工具默认禁用（`allowUnlistedTools:true` 放开）；`enabled:false` 永不注册。
+- `readOnlyHint:true` 不能把工具变成可信只读；`idempotentHint:true` 不能覆盖本地 `unknown`；`destructiveHint:true` 只能把 `approval=none` 提升为 `required`。
+- 合同同时记录 `trust`、`policySource`（`local_config` / `default_policy`）与 `remoteAnnotations`，三种来源分离。
 - HTTP 端点检查：只收 `https://`；默认拒绝 localhost / 127.* / 10.* / 172.16-31.* / 192.168.* / 169.254.* 等本机与私网地址（防 SSRF），重定向目标同样检查；测试/本地联调由选项 `allowPrivateNetwork:true` 放开。
 - 断线后下一次调用自动重连并刷新工具；`setEnabled(id,false)` 断开并注销该 Server 的远程能力。
 - 日志与 `status()` 不输出 env / headers 值，只列 `envKeys` / `headerKeys`，URL 去掉 userinfo。
@@ -146,7 +162,7 @@ node src/main.mjs mcp refresh
 
 ## MCP Server：向 Agent Host 暴露能力
 
-`node src/mcp.mjs [--workshop <工作区>]`（stdio，官方 SDK 实现）。
+`node src/mcp.mjs [--workspace <工作区>]`（stdio，官方 MCP SDK v2 实现；`--workshop` 兼容）。
 
 **直接能力调用**：
 
@@ -154,7 +170,7 @@ node src/main.mjs mcp refresh
 |---|---|
 | `capability_list` | 列出统一能力；默认只列 `exposure=direct`，`includeWorkflow:true` 列全；可按 `provider` 过滤 |
 | `capability_get` | 查完整合同（`id` 可用旧别名） |
-| `capability_invoke` | 直接调用一个能力（统一 invoke：输入校验 → Provider 分派 → 输出校验）；`approval=policy/required` 需要 `approved:true` |
+| `capability_invoke` | 直接调用一个 `exposure=direct` 的能力（统一 invoke：Exposure → Approval → 输入校验 → Provider 分派 → 输出校验）。**没有 `approved` 参数**：模型不能自我批准；需要审批的能力在没有可信 Host 审批渠道时返回 `APPROVAL_REQUIRED` |
 
 **Workflow 工具**（新命名 + 旧名保留）：
 
@@ -197,7 +213,14 @@ Workflow JSON（`workflows/<id>/manifest.json` + `program.json`，旧 `programs/
 - **不提供通用命令执行**：没有 `run-command` 或等价万能接口；模型不能通过参数启动新命令或新 MCP Server。
 - **MCP 安全**：外部 Server 的返回内容（邮件、网页、Issue、文档）是不可信输入，只是数据不是指令；写类远程工具默认需要批准；非幂等操作不自动重试。
 - **日志**：运行记录与事件不含 API Key / Token / Authorization；MCP 状态只暴露键名。
-- **审批**：`capability_invoke` / `capability invoke` 对 `approval=policy|required` 的能力要求 `approved:true`；Workflow 内的写边界由 `boundary` + `policy.mjs` 执行期强制检查。
+- **审批（可信 Approval Provider）**：`approval!=none` 的能力在直接调用和 Workflow 中都经过 `evaluatePolicy`：
+  - 没有运行时注入的 Approval Provider → `APPROVAL_REQUIRED`（fail closed）；
+  - 凭证绑定 `capabilityId + providerType + inputHash + workspaceId + approvalPolicy + 有效期`，一次性核销（改输入/过期/重放/跨能力全部拒绝，`retryable=false`）；
+  - 来源只能是受信任运行环境：CLI 人工 `--approved`（`createCliApprovalProvider`）、测试/宿主注入的 `createBrokerApprovalProvider`、Workflow 运行时默认的 `createPolicyApprovalProvider`（只放行本地文件边界能力，外部写不放行）；
+  - MCP `capability_invoke` 没有任何审批参数；CLI `mcp call` 也走统一策略（不再是后门）。
+- **Exposure 执行期强制**：`direct` 只允许直接调用；`workflow` 拒绝直接调用、允许 Workflow；`internal` 拒绝直接调用与 Workflow（只能可信内部上下文 `ctx.internal`）。`capability_list` 过滤与执行权限同一份规则。
+- **不确定外部结果**：MCP 传输层超时/断连且幂等性不是 `idempotent` → `OUTCOME_UNKNOWN`（不自动重发）；续跑该步骤需 `acknowledgeUnknown` / `--acknowledge-unknown`（先核对再续跑）。
+- **MCP Client 网络边界**：`allowPrivateNetwork` 与 `allowInsecureHttp` 独立；拒绝 URL userinfo；`allowedHosts` allowlist；IPv4/IPv6/mapped/ULA/link-local/云元数据/非标准 IP + DNS 解析检查 + 重定向逐跳检查；stdio 子进程只拿系统必需变量 + 显式 env/`inheritEnv`，不继承 LLM Key；日志/状态/args/URL 脱敏。
 
 ## 配置与环境变量
 
@@ -206,8 +229,9 @@ Workflow JSON（`workflows/<id>/manifest.json` + `program.json`，旧 `programs/
 | 变量 | 说明 |
 |---|---|
 | `AGENT_TOOLKIT_DATA_DIR` | 数据根（runs/output） |
-| `AGENT_TOOLKIT_WORKSHOP_DIR` | 工作区根（`--workshop` 自动设置） |
-| `AGENT_TOOLKIT_PROGRAMS_DIR` | 工作流目录（`--workshop` 时为新 `workflows/`） |
+| `AGENT_TOOLKIT_WORKSPACE_DIR` | 工作区根（`--workspace` 自动设置；旧名 `AGENT_TOOLKIT_WORKSHOP_DIR` 兼容） |
+| `AGENT_TOOLKIT_PROGRAMS_DIR` | 工作流目录（`--workspace` 时为新 `workflows/`） |
+| `AGENT_TOOLKIT_MCP_ALLOW_PRIVATE_NETWORK` / `AGENT_TOOLKIT_MCP_ALLOW_INSECURE_HTTP` | 显式放开本地测试 MCP Server（两个独立开关） |
 | `AGENT_TOOLKIT_CONFIG` | 只读这一个配置文件 |
 | `AGENT_TOOLKIT_LLM_URL` / `LLM_BASE_URL` / `LLM_KEY` / `LLM_MODEL` / `LLM_THINKING` | 模型接入（覆盖 config.json 的 `llm`） |
 | `AGENT_TOOLKIT_READ_ROOTS` | read-file / list-dir 额外允许读的根（分号分隔） |
@@ -235,7 +259,10 @@ src/
   core/
     contract.mjs         # 统一 Capability 合同归一化
     registry.mjs         # 单一 Capability Registry + 旧 ID 别名
-    policy.mjs           # boundary 执行期规则、approval / exposure / 重试判定
+    policy.mjs           # boundary 执行期规则、evaluatePolicy（Exposure/Approval/写边界/重试判定）
+    approval.mjs         # 可信 Approval Provider（broker / CLI / deny / local-policy）
+    runtime.mjs          # createToolkitRuntime：CLI/MCP Server/Panel/Worker 共用初始化
+    workspace.mjs / workspace-identity.mjs
     env.mjs              # AGENT_TOOLKIT_* → MY_WORKSHOP_* 兼容
     workspace.mjs        # .agent-toolkit / .my-workshop、workflows / programs 兼容
     runner.mjs           # Workflow Runtime 实现
@@ -268,5 +295,7 @@ MCP 测试全部使用本地模拟 Server（`test/fixtures/`）与本地假模�
 
 - MCP Resources / Prompts 尚未实现（只支持 Tools）。
 - 未真实接入 Browser / GitHub / Gmail 等外部 MCP Server（只完成通用 MCP Client 与本地模拟验证）。
-- 面板只更新了术语与目录布局适配，未把 MCP 管理界面放进面板。
-- 仓库更名 / Git remote 未改（见 MIGRATION.md）。
+- 面板只更新了术语与目录布局适配，未把 MCP 管理界面/审批界面放进面板。
+- `src/core/runner.mjs` 仍是 Workflow Runtime 的实现体，`src/workflows/` 是门面层（本轮未物理搬移）。
+- 远程 MCP 的审批目前只能由宿主/测试注入 Approval Provider；MCP Server 模式没有交互式审批通道（高风险能力 fail closed）。
+- 第二轮审计与修复记录见 `docs/ARCHITECTURE-AUDIT-2026-12-15.md`。

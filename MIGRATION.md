@@ -141,3 +141,18 @@ MCP Client 管理（CLI）：`agent-toolkit mcp list | status | tools <server> |
 
 - 仓库改名 / 改 remote 不在本次范围；本地 `package.json` 已改为 `agent-toolkit`，GitHub 仓库改名与 remote 由用户决定。
 - 历史数据迁移工具默认不运行；是否把现有工作区 `.my-workshop` 迁成 `.agent-toolkit` 由用户决定。
+
+
+## 9. 第二轮修复（2026-12-15）
+
+详见 `docs/ARCHITECTURE-AUDIT-2026-12-15.md`。要点：
+
+- **MCP 工具信任**：`mcp-servers.json` 的 `servers[].tools.<name>` 本地策略（`enabled/trust/approval/idempotency/exposure`）；远程 Annotation 不再授予信任；未配置默认 `trust=unknown / approval=required / idempotency=unknown`；`tools` 表存在时未列出默认禁用（`allowUnlistedTools:true` 放开）。旧配置（无 `tools` 表）仍可加载，但工具默认严格（需要 `trust:"read_only"` 或 `approval` 才免审批）。
+- **审批**：MCP `capability_invoke` 删除 `approved` 参数；审批只能来自可信运行环境（CLI `--approved`、宿主/测试注入的 Approval Provider、Workflow 默认本地策略）；无来源 fail closed；凭证绑定输入/能力/工作区/有效期、一次性防重放。旧调用方传 `approved:true` 不再有效。
+- **Exposure**：直接调用只允许 `direct`；Workflow 允许 `direct|workflow`、拒绝 `internal`；`text.encode` 等 workflow 级能力不能再用 `capability_invoke`/`capability invoke` 直接调（旧测试已更新）。
+- **MCP Workflow / Worker**：含 `mcp.*` 的 Workflow 交给 detached Worker 执行（`run.json` `exec:'worker'`），Worker 自己读 `mcp-servers.json` 重连；Capability Contract 不再含 manager 对象。
+- **SDK v2**：`@modelcontextprotocol/sdk@1.32.2` → `@modelcontextprotocol/client@2.5.0` + `@modelcontextprotocol/server@2.5.0`（锁文件已更新）。
+- **幂等/不确定结果**：`OUTCOME_UNKNOWN` 错误码；`resumeRun` 需 `acknowledgeUnknown`（CLI `--acknowledge-unknown`）。
+- **MCP Client 安全**：`allowPrivateNetwork` 与 `allowInsecureHttp` 分离；DNS 解析检查；重定向逐跳检查；子进程环境隔离（`buildChildEnvironment`）；args/URL/错误脱敏；`allowedHosts` allowlist；`AGENT_TOOLKIT_MCP_ALLOW_PRIVATE_NETWORK` / `AGENT_TOOLKIT_MCP_ALLOW_INSECURE_HTTP` 环境变量供 Worker 使用。
+- **命名**：`--workspace` / `AGENT_TOOLKIT_WORKSPACE_DIR` / `workspaceRoot()` / `src/core/workspace-identity.mjs` 成为主名；旧 `--workshop` / `WORKSHOP_DIR` / `workshopRoot()` / `workshop-identity.mjs` 保留兼容。
+- **仓库清理**：`config.phone.json` 移出 Git 跟踪并加入 `.gitignore`（本地文件保留），新增 `config.phone.example.json`。

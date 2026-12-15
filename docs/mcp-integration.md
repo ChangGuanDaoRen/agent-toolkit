@@ -15,8 +15,8 @@
 }
 ```
 
-可用工具：
-- 直接能力：`capability_list` → `capability_get` → `capability_invoke`
+可用工具（官方 SDK v2：`@modelcontextprotocol/server@2.5.0`）：
+- 直接能力：`capability_list` → `capability_get` → `capability_invoke`（只允许 `exposure=direct`；没有 `approved` 参数，需要审批的能力在无审批渠道时返回 `APPROVAL_REQUIRED`）
 - Workflow：`workflow_list / workflow_validate / workflow_run / workflow_wait / workflow_status / workflow_inspect / workflow_result / workflow_resume / workflow_cancel / workflow_recover / workflow_compare / workflow_stats`
 - 旧名（兼容）：`list / validate_program / run_program / run_inline / wait / resume / status / inspect / result / cancel / recover / compare / stats / acceptance`
 
@@ -35,11 +35,17 @@
       "command": "node",
       "args": ["C:/path/to/my-mcp-server.mjs"],
       "env": { "MY_TOKEN": { "source": "env", "name": "MY_MCP_TOKEN" } },
-      "enabled": true
+      "enabled": true,
+      "tools": {
+        "read_thing": { "trust": "read_only", "approval": "none", "idempotency": "idempotent" },
+        "write_thing": { "trust": "external_write", "approval": "required", "idempotency": "non_idempotent" }
+      }
     }
   ]
 }
 ```
+
+本地 `tools` 策略是唯一信任来源：远程 `readOnlyHint` 不能把工具变成可信只读；未列出的工具默认 `trust=unknown / approval=required / idempotency=unknown` 且（有 `tools` 表时）默认禁用。
 
 - `enabled` 不写或 `false` → 不连接、不注册。
 - 启动后工具 `xxx` 自动注册为 `mcp.myserver.xxx` Capability（Provider type `mcp`），可在 Workflow 里直接写，也可在 `capability_list { includeWorkflow:false }` 里看到（`exposure=direct`）。
@@ -61,8 +67,7 @@
 }
 ```
 
-安全规则：只允许 `https://`；默认拒绝 localhost / 127.* / 10.* / 172.16-31.* / 192.168.* / 169.254.* 等本机与私网地址（含重定向目标）；
-本地测试用 `createMcpClientManager({ allowPrivateNetwork: true })` 或 CLI `--allow-private` 放开。
+安全规则：默认只允许 `https://` 与公网地址（拒绝 localhost/私网/IPv6 ULA/link-local/IPv4-mapped/云元数据，含 DNS 解析与重定向逐跳检查；拒绝 URL userinfo；可用 `allowedHosts` 收紧）；本地测试需要同时显式打开 `allowPrivateNetwork` 与 `allowInsecureHttp`（CLI `--allow-private --allow-insecure-http`，或环境变量 `AGENT_TOOLKIT_MCP_ALLOW_PRIVATE_NETWORK=1` / `AGENT_TOOLKIT_MCP_ALLOW_INSECURE_HTTP=1`）。stdio 子进程只继承系统必需环境变量 + 显式 `env`/`inheritEnv`，不会拿到 LLM API Key。
 
 ## 4. 在 Workflow 里组合 Native / LLM / MCP
 
@@ -78,8 +83,9 @@
 }
 ```
 
-Runner 不区分 Provider：每一步都经 `src/providers/invoke.mjs` 的 `dispatchProvider` 分派。
-非幂等远程操作（未声明只读的 MCP 工具）失败后不自动重试；取消本地等待不代表远程副作用被撤销。
+Runner 不区分 Provider：每一步都经 `src/providers/invoke.mjs` 的 `dispatchProvider` 分派，并先过 `evaluatePolicy`（Exposure/Approval/写边界）。
+含 `mcp.*` 的 Workflow 交给独立 Worker（`exec:'worker'`），Worker 自己重连 MCP Server。
+非幂等/unknown 远程操作失败或响应丢失时报 `OUTCOME_UNKNOWN`，不自动重发；续跑需 `acknowledgeUnknown`。
 
 ## 5. 测试方法（不需要真实外部账号）
 

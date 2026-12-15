@@ -147,7 +147,7 @@ note(typeof started.runId === 'string', '1 Agent 通过工作区 MCP 启动工�
 note(started.workshop === workshopDir, '回执带正确工作区身份', String(started.workshop));
 
 const runId = started.runId;
-const runMeta = JSON.parse(await fs.readFile(path.join(workshopDir, '.my-workshop', 'runs', runId, 'run.json'), 'utf8'));
+const runMeta = JSON.parse(await fs.readFile(path.join(workshopDir, '.agent-toolkit', 'runs', runId, 'run.json'), 'utf8'));
 note(runMeta.exec === 'worker', '2 工作流交给独立 worker 进程', `pid=${runMeta.pid}`);
 
 const beforeExit = await callTool(a, 'inspect', { runId });

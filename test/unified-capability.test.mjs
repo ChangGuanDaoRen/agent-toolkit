@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 
 import * as service from '../src/core/service.mjs';
 import * as registry from '../src/core/registry.mjs';
+import { createCliApprovalProvider } from '../src/core/approval.mjs';
 
 const tmpDirs = [];
 async function tmp(prefix) {
@@ -64,27 +65,37 @@ test('旧 ID 别名：注册键只有规范 ID，旧 ID 能解析到同一合同
   assert.equal(all.capabilities.some((c) => c.id === 'generation.draft'), true);
 });
 
-test('统一 invoke：旧 ID / 规范 ID 都可调，返回归一化结果；approval 策略在受控入口生效', async () => {
-  const ok = await service.invokeCapability('text.encode', { text: '你好' });
+test('统一 invoke：旧 ID / 规范 ID 都可调，返回归一化结果；exposure 与 approval 在受控入口强制生效', async () => {
+  // direct 级能力（text.diff）可以直接调用；旧 ID 走别名
+  const ok = await service.invokeCapability('text.diff', { oldText: 'a', newText: 'b' });
   assert.equal(ok.ok, true);
-  assert.equal(ok.capabilityId, 'text.encode');
+  assert.equal(ok.capabilityId, 'text.diff');
   assert.equal(ok.provider, 'native');
-  assert.equal(Buffer.from(ok.result.base64, 'base64').toString('utf8'), '你好');
 
-  const alias = await service.invokeCapability('encode-text', { text: 'abc' });
+  const alias = await service.invokeCapability('diff-text', { oldText: 'a', newText: 'b' });
   assert.equal(alias.ok, true);
-  assert.equal(alias.capabilityId, 'text.encode');
+  assert.equal(alias.capabilityId, 'text.diff');
 
-  const bad = await service.invokeCapability('text.encode', { wrong: 1 });
+  const bad = await service.invokeCapability('text.diff', { wrong: 1 });
   assert.equal(bad.ok, false);
   assert.equal(bad.error.code, 'SCHEMA_INVALID');
 
-  // 写外部/落盘的 commit 能力：受控入口（enforceApproval）先要批准
-  const denied = await service.invokeCapability('filesystem.promote_file', {}, { enforceApproval: true });
+  // exposure=workflow 的数据交接能力：直接调用必须被拒（只能通过 Workflow 用）
+  const blocked = await service.invokeCapability('text.encode', { text: '你好' });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'CAPABILITY_NOT_EXPOSED');
+  const blockedAlias = await service.invokeCapability('encode-text', { text: 'abc' });
+  assert.equal(blockedAlias.ok, false);
+  assert.equal(blockedAlias.error.code, 'CAPABILITY_NOT_EXPOSED');
+
+  // 写外部/落盘的 commit 能力：没有可信审批来源 → APPROVAL_REQUIRED（fail closed）
+  const denied = await service.invokeCapability('filesystem.promote_file', {});
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, 'APPROVAL_REQUIRED');
-  // approved:true 放行 approval 检查（随后因缺运行上下文而在能力内部失败，不再报 APPROVAL）
-  const allowed = await service.invokeCapability('filesystem.promote_file', {}, { enforceApproval: true, approved: true });
+  // 注入 CLI 人工确认 Provider 后放行 approval 检查（随后因缺运行上下文失败，不再报 APPROVAL）
+  const allowed = await service.invokeCapability('filesystem.promote_file', {}, {
+    approvalProvider: createCliApprovalProvider({ approved: true }),
+  });
   assert.equal(allowed.ok, false);
   assert.notEqual(allowed.error.code, 'APPROVAL_REQUIRED');
 });

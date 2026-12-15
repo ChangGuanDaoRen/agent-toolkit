@@ -3,18 +3,19 @@
 // 命令组：
 //   capability list|inspect|invoke
 //   workflow list|validate|run|inspect|status|result|wait|resume|cancel|recover|compare|stats
-//   mcp list|status|tools|call|refresh
+//   mcp list|status|tools|call|refresh|enable|disable
 //   config / list / version / help
-// 旧顶层命令（run / resume / inspect / cancel / recover / config / list）全部保留为别名。
+// 旧顶层命令（run / resume / inspect / cancel / recover / config / list）保留为别名。
 // 成功退出码 0，失败 1；不直接 process.exit()，只设 exitCode，避免管道上 stdout 被截断。
 //
-// 隔离约定：一个工作区＝一个进程。
-//   node src/main.mjs --workshop C:/projects/A workflow run ...
-// 数据根指向 <工作区>/.agent-toolkit（旧 .my-workshop 兼容），工作流根指向 <工作区>/workflows（旧 programs 兼容）。
+// 所有入口（CLI / MCP Server / Panel / Worker）共用 src/core/runtime.mjs 的初始化：
+// 工作区解析 → 本地能力注册 → MCP Client（CLI 惰性连接，只在用到 mcp.* 时）→ Workflow 加载。
+// CLI 退出（含异常）时关闭自己创建的 MCP Client（finally），不留 MCP 子进程。
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { describeConfig } from './core/config.mjs';
-import { applyWorkspaceEnv } from './core/workspace.mjs';
+import { createToolkitRuntime } from './core/runtime.mjs';
+import { createCliApprovalProvider } from './core/approval.mjs';
 
 function print(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -25,7 +26,6 @@ function fail(message, code = 1) {
   return code;
 }
 
-// 取出 --key value 形式的选项，返回 [剩余参数, 选项表]
 function takeOptions(argv, names) {
   const rest = [];
   const options = {};
@@ -57,12 +57,15 @@ async function readStdin() {
 
 const HELP = `agent-toolkit — 统一 Capability 工具集（native / llm / mcp）+ 可选 Workflow Runtime
 
-用法: agent-toolkit [--workshop <目录>] <命令> [参数]
+用法: agent-toolkit [--workspace <目录>] <命令> [参数]
+      （--workshop 是 --workspace 的兼容别名；环境变量 AGENT_TOOLKIT_WORKSPACE_DIR / AGENT_TOOLKIT_WORKSHOP_DIR 同理）
 
 Capability（直接调用）:
   capability list [--detail summary|full] [--include-workflow] [--provider native|llm|mcp]
   capability inspect <id>              查看完整合同（旧 ID 也可，按别名解析）
-  capability invoke <id> [inputJson] [--approved]   统一 invoke（策略检查 + 输入输出校验）
+  capability invoke <id> [inputJson] [--approved]
+      统一 invoke：exposure 必须为 direct；approval 非 none 时需要人工确认（--approved 是 CLI 人工入口，
+      不是模型参数；MCP 的 capability_invoke 没有 approved 参数，没有可信审批来源时 fail closed）
 
 Workflow（多能力组合执行）:
   workflow list
@@ -72,7 +75,8 @@ Workflow（多能力组合执行）:
   workflow status [--limit N]
   workflow result <runId> [stepId]
   workflow wait <runId> [--timeout ms]
-  workflow resume <runId> [--patch {}",  --timeout ms]
+  workflow resume <runId> [--patch {}] [--acknowledge-unknown] [--timeout ms]
+      OUTCOME_UNKNOWN 的步骤必须核对后再带 --acknowledge-unknown 续跑
   workflow cancel <runId>
   workflow recover
   workflow compare <runA> <runB>
@@ -81,23 +85,49 @@ Workflow（多能力组合执行）:
 MCP Client（外部 MCP Server）:
   mcp list | mcp status [serverId]
   mcp tools <serverId>
-  mcp call <serverId> <tool> [argsJson] [--allow-private]
+  mcp call <serverId> <tool> [argsJson] [--allow-private] [--allow-insecure-http]
   mcp refresh [serverId]
+  mcp enable|disable <serverId>
 
 兼容的旧命令: run / resume / inspect / cancel / recover / config / list
 
 环境变量: AGENT_TOOLKIT_*（旧 MY_WORKSHOP_* 兼容；新名优先）
-  DATA_DIR / WORKSHOP_DIR / PROGRAMS_DIR / READ_ROOTS / CONFIG / LLM_* / MCP_CONFIG / ...
+  WORKSPACE_DIR / DATA_DIR / PROGRAMS_DIR / READ_ROOTS / CONFIG / LLM_* / MCP_CONFIG / NO_MCP / ...
 `;
 
-const [argv, globals] = takeOptions(process.argv.slice(2), ['--workshop']);
-if (globals.workshop !== undefined) {
-  const workshopRoot = path.resolve(globals.workshop);
-  applyWorkspaceEnv(workshopRoot);
-}
+const [argv, globals] = takeOptions(process.argv.slice(2), ['--workspace', '--workshop']);
+const workspaceArg = globals.workspace ?? globals.workshop ?? undefined;
+const allowPrivateNetwork = hasFlag(argv, '--allow-private');
+const allowInsecureHttp = hasFlag(argv, '--allow-insecure-http');
 
-// 环境变量定下后才加载 service：程序根与数据根都在模块加载时读取
-const service = await import('./core/service.mjs');
+// 与 MCP Server / Panel / Worker 共用同一套 Runtime 初始化；CLI 的 MCP 连接是惰性的：
+// 纯本地命令（capability list、纯 Native Workflow）不会触发任何外部 MCP 连接。
+const runtime = await createToolkitRuntime({
+  workspace: workspaceArg,
+  mcp: { lazy: true, allowPrivateNetwork, allowInsecureHttp },
+  workflows: { enabled: true },
+  log: (line) => process.stderr.write(`${line}\n`),
+});
+const service = runtime.service;
+
+/** 用到 mcp.* 能力（或找不到程序可能是缺 MCP 能力没加载上）时才连 MCP，然后重载 Workflow。 */
+async function ensureForProgram(programRef) {
+  if (!runtime.mcpEnabled) return;
+  const hasMcpStep = (steps) => Array.isArray(steps) && steps.some((s) => String(s?.capability ?? '').startsWith('mcp.'));
+  let needs = false;
+  if (typeof programRef === 'string') {
+    if (!service.listPrograms().includes(programRef)) needs = true;
+    else {
+      try { needs = hasMcpStep(service.describeProgramOne(programRef).steps); } catch { needs = false; }
+    }
+  } else if (programRef && typeof programRef === 'object') {
+    needs = hasMcpStep(programRef.steps);
+  }
+  if (needs) {
+    await runtime.ensureMcp();
+    await runtime.reloadWorkflows();
+  }
+}
 
 async function doRun(args) {
   const [rest, options] = takeOptions(args, ['--timeout', '--step-timeout', '--program']);
@@ -128,6 +158,14 @@ async function doRun(args) {
     }
   }
 
+  await ensureForProgram(programRef);
+  if (typeof programRef === 'string' && !service.listPrograms().includes(programRef)) {
+    const errs = runtime.workflowErrors.filter((item) => item.program === programRef);
+    if (errs.length > 0) {
+      return fail(`WORKFLOW_UNAVAILABLE:${programRef}: ${errs.map((e) => e.error).join('; ')}`);
+    }
+  }
+
   const opts = {};
   if (options.timeout !== undefined) opts.timeoutMs = Number(options.timeout);
   if (options['step-timeout'] !== undefined) opts.stepTimeoutMs = Number(options['step-timeout']);
@@ -140,9 +178,11 @@ async function doRun(args) {
 }
 
 async function doResume(args) {
-  const [rest, options] = takeOptions(args, ['--patch', '--timeout', '--step-timeout']);
+  const acknowledgeUnknown = hasFlag(args, '--acknowledge-unknown');
+  const cleaned = withoutFlags(args, ['--acknowledge-unknown']);
+  const [rest, options] = takeOptions(cleaned, ['--patch', '--timeout', '--step-timeout']);
   const [runId] = rest;
-  if (!runId) return fail('用法: workflow resume <runId> [--patch {}] [--timeout ms]\n  把已经成功的步骤继承下来，从失败那一步接着跑；--patch 可以改失败步骤的输入');
+  if (!runId) return fail('用法: workflow resume <runId> [--patch {}] [--acknowledge-unknown] [--timeout ms]\n  把已经成功的步骤继承下来，从失败那一步接着跑；--patch 可以改失败步骤的输入');
 
   const opts = {};
   if (options['timeout'] !== undefined) opts.timeoutMs = Number(options.timeout);
@@ -154,6 +194,7 @@ async function doResume(args) {
       return fail(`--patch 不是合法 JSON: ${err.message}`);
     }
   }
+  if (acknowledgeUnknown) opts.acknowledgeUnknown = true;
 
   const { runId: nextId, done } = await service.resumeRun(runId, opts);
   const summary = await done;
@@ -172,11 +213,13 @@ async function doValidate(args) {
     } catch (err) {
       return fail(`--program 读不出合法 JSON: ${err.message}`);
     }
+    await ensureForProgram(program);
     print(await service.validateProgram(program));
     return 0;
   }
   const [programId] = rest;
   if (!programId) return fail('用法: workflow validate <programId> | workflow validate --program <file|->');
+  await ensureForProgram(programId);
   print(await service.validateProgram(programId));
   return 0;
 }
@@ -215,10 +258,15 @@ async function doCapability(args) {
         return fail(`inputJson 不是合法 JSON: ${err.message}`);
       }
     }
-    const result = await service.invokeCapability(id, input, {
-      enforceApproval: true,
-      approved: hasFlag(rest, '--approved'),
-    });
+    if (id.startsWith('mcp.') && runtime.mcpEnabled) {
+      await runtime.ensureMcp();
+      await runtime.reloadWorkflows();
+    }
+    const ctx = { invokeMode: 'direct' };
+    // CLI 人工确认入口：只有用户在命令行显式输入 --approved 才注入审批 Provider；
+    // 不是模型参数，不来自 Workflow JSON。
+    if (hasFlag(rest, '--approved')) ctx.approvalProvider = createCliApprovalProvider({ approved: true });
+    const result = await service.invokeCapability(id, input, ctx);
     print(result);
     return result.ok ? 0 : 1;
   }
@@ -228,7 +276,16 @@ async function doCapability(args) {
 async function doWorkflow(args) {
   const [sub, ...rest] = args;
   if (sub === 'list') {
-    print({ workflows: service.describePrograms() });
+    // 有文件型 Workflow 因为缺 mcp.* 能力没加载上时，才连接 MCP 后重载一次（纯本地工作流不触发连接）
+    if (runtime.mcpEnabled && runtime.workflowErrors.some((item) => /UNKNOWN_CAPABILITY:mcp\./.test(String(item.error ?? '')))) {
+      try {
+        await runtime.ensureMcp();
+        await runtime.reloadWorkflows();
+      } catch (err) {
+        return fail(`MCP 初始化失败: ${err?.message ?? err}`);
+      }
+    }
+    print({ workflows: service.describePrograms(), errors: runtime.workflowErrors });
     return 0;
   }
   if (sub === 'validate') return doValidate(rest);
@@ -286,13 +343,15 @@ async function doWorkflow(args) {
 
 async function doMcp(args) {
   const [sub, ...rest] = args;
-  const allowPrivateNetwork = hasFlag(rest, '--allow-private');
-  const cleaned = withoutFlags(rest, ['--allow-private']);
+  const cleaned = withoutFlags(rest, ['--allow-private', '--allow-insecure-http', '--approved']);
   if (sub === 'list' || sub === 'status') {
-    print((await service.initMcp({ connect: false, allowPrivateNetwork })).status(cleaned[0]));
+    const manager = await runtime.ensureMcp().catch(() => null);
+    if (!manager) return fail(`MCP 未启用或初始化失败: ${runtime.mcpError ?? 'AGENT_TOOLKIT_NO_MCP=1'}`);
+    print(manager.status(cleaned[0]));
     return 0;
   }
-  const manager = await service.initMcp({ connect: false, allowPrivateNetwork });
+  const manager = await runtime.ensureMcp().catch((err) => { fail(String(err?.message ?? err)); return null; });
+  if (!manager) return 1;
   if (sub === 'tools') {
     const [serverId] = cleaned;
     if (!serverId) return fail('用法: mcp tools <serverId>');
@@ -315,14 +374,22 @@ async function doMcp(args) {
   }
   if (sub === 'call') {
     const [serverId, tool, argsJson] = cleaned;
-    if (!serverId || !tool) return fail('用法: mcp call <serverId> <tool> [argsJson]');
+    if (!serverId || !tool) return fail('用法: mcp call <serverId> <tool> [argsJson] [--approved]');
     let input = {};
     if (argsJson !== undefined) {
       try { input = JSON.parse(argsJson); } catch (err) { return fail(`argsJson 不是合法 JSON: ${err.message}`); }
     }
-    const result = await manager.callTool(serverId, tool, input);
+    // 原始 mcp call 也走统一策略（exposure + approval）：不再是绕过审批的后门。
+    // 未注册（被禁用/不在白名单）的工具直接拒绝；需要审批的工具必须由用户显式 --approved。
+    const id = `mcp.${serverId}.${tool}`;
+    if (!service.hasCapability(id)) {
+      return fail(`MCP_TOOL_UNAVAILABLE:${id}（未注册：Server 未启用、工具被策略禁用或不在白名单）`);
+    }
+    const ctx = { invokeMode: 'direct' };
+    if (hasFlag(rest, '--approved')) ctx.approvalProvider = createCliApprovalProvider({ approved: true });
+    const result = await service.invokeCapability(id, input, ctx);
     print(result);
-    return 0;
+    return result.ok ? 0 : 1;
   }
   if (sub === 'enable' || sub === 'disable') {
     const [serverId] = cleaned;
@@ -342,11 +409,10 @@ async function main(args) {
     return 0;
   }
   if (command === 'version' || command === '--version' || command === '-v') {
-    print({ name: 'agent-toolkit', version: '0.2.0' });
+    print({ name: 'agent-toolkit', version: '0.3.0' });
     return 0;
   }
 
-  // 新旧命令组
   if (command === 'capability') return doCapability(tail);
   if (command === 'workflow') return doWorkflow(tail);
   if (command === 'mcp') return doMcp(tail);
@@ -376,13 +442,10 @@ async function main(args) {
   }
   if (command === 'list') {
     print({
-      workshop: {
-        root: process.env.AGENT_TOOLKIT_WORKSHOP_DIR ?? process.env.MY_WORKSHOP_WORKSHOP_DIR ?? null,
-        dataDir: process.env.AGENT_TOOLKIT_DATA_DIR ?? process.env.MY_WORKSHOP_DATA_DIR ?? null,
-        programsDir: process.env.AGENT_TOOLKIT_PROGRAMS_DIR ?? process.env.MY_WORKSHOP_PROGRAMS_DIR ?? null,
-      },
+      workspace: runtime.workspace,
       model: describeConfig().llm,
-      programs: service.describePrograms(),
+      workflows: service.describePrograms(),
+      workflowErrors: runtime.workflowErrors,
       capabilities: service.describeCapabilities(),
     });
     return 0;
@@ -392,10 +455,12 @@ async function main(args) {
 }
 
 main(argv).then(
-  (code) => {
+  async (code) => {
+    await runtime.close();
     process.exitCode = code;
   },
-  (err) => {
+  async (err) => {
+    await runtime.close();
     process.exitCode = fail(err?.message ?? err);
   },
 );

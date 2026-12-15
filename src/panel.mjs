@@ -191,6 +191,14 @@ if (!workshops.length) {
 }
 
 const service = await import('./core/service.mjs');
+// 与 CLI / MCP Server / Worker 共用同一套 Runtime 初始化里的 MCP 阶段：
+// 面板启动时连 enabled 的 MCP Server（若配置了 mcp-servers.json），工作区切换时 reloadPrograms
+// 才能加载引用 mcp.* 能力的文件型 Workflow。失败不拦面板启动。
+try {
+  await service.initMcp({ connect: true, log: (line) => console.error(line) });
+} catch (err) {
+  console.error(`[panel] MCP 初始化失败（不影响本地能力）: ${err?.message ?? err}`);
+}
 
 /* ---------------- 串行请求：service 的数据根与程序根都来自环境变量，切工作区必须一个一个来 ---------------- */
 

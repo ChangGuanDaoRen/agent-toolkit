@@ -15,8 +15,10 @@ import { fileURLToPath } from 'node:url';
 import { getExecutable, getProgram, normalizeProgram, isStandardCapability } from './registry.mjs';
 import { loadConfig } from './config.mjs';
 import { loadInstances } from './instances.mjs';
-import { checkContext, isRepeatable, isRetryableCapability } from './policy.mjs';
+import { evaluatePolicy, isRetryableCapability } from './policy.mjs';
+import { createPolicyApprovalProvider } from './approval.mjs';
 import { dispatchProvider } from '../providers/invoke.mjs';
+import { currentWorkspaceRoot } from './workspace.mjs';
 import { validate } from './validate.mjs';
 import { isInside } from './paths.mjs';
 import { renameWithRetry } from './file-lock.mjs';
@@ -421,8 +423,8 @@ async function attemptStep(stepDef, stepInput, ctx, runSignal, timeoutMs) {
   let capability = null;
   try {
     capability = getExecutable(stepDef.capability);
-    // 边界规则先查：写能力拿不到它被允许写的目录，就不该跑
-    checkContext(capability.id, capability.boundary, capability.writes, ctx);
+    // 统一策略评估（与直接调用同一套）：Exposure → 合同自洽 → Approval → 写边界上下文
+    await evaluatePolicy({ capability, input: stepInput, ctx, mode: 'workflow' });
     // 输入校验在调用之前，输出校验在调用之后，都不放进能力里
     validate(stepInput, capability.inputSchema);
     const output = await invokeWithTimeout(capability, stepInput, ctx, runSignal, timeoutMs);
@@ -589,6 +591,12 @@ async function execute(record, program, input, options) {
     dataDir: dataRoot(),
     // 工作区根：exec 边界的写入范围就是它；没有 --workshop 时为空，exec 类能力会直接拒绝
     workshopDir: record.workshopRoot,
+    workspaceId: record.workshopRoot ?? null,
+    // Workflow 调用模式：允许 direct + workflow 级能力，拒绝 internal（除非可信内部上下文）
+    invokeMode: 'workflow',
+    // 可信审批来源由运行时注入（不是 Workflow JSON / 模型参数）：
+    // 默认本地策略放行本地文件边界内的能力，外部写操作必须另有真实审批来源
+    approvalProvider: options?.approvalProvider ?? createPolicyApprovalProvider(),
     // 起跑时定格的模型配置与读根：能力只用 ctx 里的，不再回头读环境变量
     config: record.config,
     readRoots: record.readRoots,
@@ -1127,7 +1135,8 @@ async function startRunLocal(programRef, input = {}, options = {}) {
     ?? String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const stepTimeoutDefault = options.stepTimeoutMs
     ?? (Number(getEnv('STEP_TIMEOUT_MS')) || 0);
-  const workshopRoot = getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null;
+  const wsRootNow = currentWorkspaceRoot();
+  const workshopRoot = wsRootNow ? path.resolve(wsRootNow) : null;
   const runTimeoutMs =
     options.timeoutMs ?? (Number(getEnv('RUN_TIMEOUT_MS')) > 0 ? Number(getEnv('RUN_TIMEOUT_MS')) : 0);
 
@@ -1145,6 +1154,7 @@ async function startRunLocal(programRef, input = {}, options = {}) {
         runTimeoutMs,
         resumedFrom,
         steps: program.steps.map((step) => ({ id: step.id, capability: step.capability })),
+        exec: 'inprocess',
       },
       null,
       2,
@@ -1208,6 +1218,14 @@ export async function resumeRun(runId, options = {}) {
   // 有副作用的步骤（promote-file）会重复交付。
   if (summary.status === 'running' || summary.status === 'pending' || summary.status === 'cancelling') {
     throw new Error(`RUN_NOT_RESUMABLE:${runId} 现在是 ${summary.status}；只能续跑 failed / cancelled / abandoned 的运行（要停就先 cancel）`);
+  }
+
+  // 外部写操作结果不确定（OUTCOME_UNKNOWN）：远程可能已经生效，不能盲目重发；
+  // 必须先核对（查询接口/人工确认），确认后由调用方显式 acknowledgeUnknown:true 才允许续跑。
+  const unknownStep = (summary.steps ?? []).find((step) => step.status !== 'succeeded'
+    && (step.errorCode === 'OUTCOME_UNKNOWN' || String(step.error ?? '').startsWith('OUTCOME_UNKNOWN')));
+  if (unknownStep && options.acknowledgeUnknown !== true) {
+    throw new Error(`RESUME_NEEDS_RECONCILIATION:${runId}:${unknownStep.id}（上次外部操作结果不确定，可能已生效；先核对再续跑，确认后传 acknowledgeUnknown）`);
   }
 
   const archived = await readJsonFile(path.join(dir, 'program.json'));
@@ -1636,7 +1654,7 @@ export async function listRuns(limit = 20) {
   try {
     entries = await fs.readdir(runsRoot(), { withFileTypes: true });
   } catch (err) {
-    if (err.code === 'ENOENT') return { runs: [], workshopRoot: getEnv('WORKSHOP_DIR') ?? null };
+    if (err.code === 'ENOENT') return { runs: [], workshopRoot: currentWorkspaceRoot() ?? null };
     throw err;
   }
   const ids = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort().reverse().slice(0, Math.max(1, Math.min(200, limit)));
@@ -1674,7 +1692,8 @@ export async function listRuns(limit = 20) {
       steps: summary.steps.map((step) => ({ id: step.id, capability: step.capability, status: step.status, durationMs: step.durationMs ?? null })),
     });
   }
-  return { runs: list, workshopRoot: getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null };
+  const wsRootList = currentWorkspaceRoot();
+  return { runs: list, workshopRoot: wsRootList ? path.resolve(wsRootList) : null };
 }
 
 /**
@@ -1714,7 +1733,9 @@ export async function cancelRun(runId, options = {}) {
 
   if (await existsFile(path.join(dir, 'logs', 'summary.json'))) {
     const summary = record?.summary ?? (await summaryFromDisk(runId));
-    return { runId, status: summary.status, cancelRequested: false, cancelled: false };
+    // 已经到终态：没发出新的取消请求（cancelRequested=false），但结果确实是 cancelled 时
+    // cancelled 应为 true（之前一律 false，调用方无法区分「已取消」和「没法取消」）。
+    return { runId, status: summary.status, cancelRequested: false, cancelled: summary.status === 'cancelled' };
   }
 
   const meta = await readJsonFile(path.join(dir, 'run.json'));
@@ -1769,6 +1790,26 @@ export async function cancelRun(runId, options = {}) {
  * 测试或临时进程自己注册的能力只活在当前进程，交给 worker 必然 UNKNOWN_CAPABILITY，只能本进程跑。
  * 环境变量 MY_WORKSHOP_INPROCESS=1 / 0 可以强制开关（排障用）。
  */
+/**
+ * 一个 Capability 能否交给独立 Worker 执行（Worker 自己重建运行环境）：
+ *   - 标准本地能力（native / llm，service 注册）→ 可以；
+ *   - MCP 远程能力（provider.type === 'mcp' 且有 server/tool）→ 可以：
+ *     Worker 进程自己读 mcp-servers.json、连 Server、注册远程能力（不再依赖父进程的 Manager）；
+ *   - 其它（测试/临时进程注册的自定义能力，只活在本进程）→ 不可以，只能本进程执行，
+ *     run.json 明确记 exec:'inprocess'（不伪装成独立 Worker）。
+ */
+export function isDetachableCapability(id) {
+  let def = null;
+  try {
+    def = getExecutable(id);
+  } catch {
+    return false;
+  }
+  if (isStandardCapability(id)) return true;
+  if (def.provider?.type === 'mcp' && typeof def.provider.server === 'string' && typeof def.provider.tool === 'string') return true;
+  return false;
+}
+
 function shouldDetach(programRef) {
   const asked = getEnv('INPROCESS');
   if (asked === '1') return false;
@@ -1779,7 +1820,7 @@ function shouldDetach(programRef) {
   } catch {
     return false; // 程序本身不合格：交给本进程路径抛原始错误，错误信息不变
   }
-  if (!program.steps.every((step) => isStandardCapability(step.capability))) return false;
+  if (!program.steps.every((step) => isDetachableCapability(step.capability))) return false;
   // 能不能被 worker 完整读回去，是交给独立进程的前提。
   // 为什么必须在这里查：父进程只把程序写进 program.json，worker 从盘上读回来再跑；
   // 遇到 getter / Proxy 这类不可序列化的输入，序列化会抛错，worker 那头拿到的就是残档，
@@ -1842,7 +1883,8 @@ async function startRunDetached(programRef, input = {}, options = {}) {
     ?? String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
   const stepTimeoutDefault = options.stepTimeoutMs
     ?? (Number(getEnv('STEP_TIMEOUT_MS')) || 0);
-  const workshopRoot = getEnv('WORKSHOP_DIR') ? path.resolve(getEnv('WORKSHOP_DIR')) : null;
+  const wsRootNow = currentWorkspaceRoot();
+  const workshopRoot = wsRootNow ? path.resolve(wsRootNow) : null;
   const runTimeoutMs =
     options.timeoutMs ?? (Number(getEnv('RUN_TIMEOUT_MS')) > 0 ? Number(getEnv('RUN_TIMEOUT_MS')) : 0);
 

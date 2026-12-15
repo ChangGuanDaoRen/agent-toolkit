@@ -4,6 +4,7 @@
 // 程序目录可以有多个：工具箱自带的全局Workflow库 + 工作区本地的 programs/。
 // 同 id 时后加载的（工作区本地）覆盖先加载的（全局），这样工作区能改Workflow而不动全局库。
 import { getEnv } from './env.mjs';
+import { currentWorkspaceRoot } from './workspace.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
@@ -68,8 +69,8 @@ registerCapability(drawContract.id, drawContract, { provider: 'llm' });
 registerCapability(animateContract.id, animateContract, { provider: 'llm' });
 registerCapability(judgeContract.id, judgeContract, { provider: 'llm' });
 
-// 内置动作：执行器的语法（读写、编解码、拼模板、切行、剥壳、结构校验）。
-// 它们不进能力表，但仍要守边界、可被工作流引用——没有它们，模型步骤之间无法交接。
+// 本地确定性能力（原「内置动作」，现与 LLM 能力同一张 Capability Registry，provider=native）：
+// 读写、编解码、拼模板、切行、剥壳、结构校验。同样守边界、可被 Workflow 引用。
 registerBuiltin(readFileContract.id, readFileContract);
 registerBuiltin(listDirContract.id, listDirContract);
 registerBuiltin(appendFileContract.id, appendFileContract);
@@ -113,7 +114,7 @@ function programRoots() {
   if (fsSync.existsSync(globalWorkflows)) add(globalWorkflows);
   add(GLOBAL_PROGRAMS_DIR);
   add(getEnv('PROGRAMS_DIR'));
-  const ws = getEnv('WORKSHOP_DIR');
+  const ws = workspaceRoot();
   if (ws) {
     if (fsSync.existsSync(path.join(ws, 'workflows'))) add(path.join(ws, 'workflows'));
     if (fsSync.existsSync(path.join(ws, 'programs'))) add(path.join(ws, 'programs'));
@@ -158,7 +159,10 @@ async function loadPrograms(onError) {
   }
 }
 
-await loadPrograms();
+// 启动时加载 Workflow：单个 Workflow 装不上（例如引用尚未连接的 mcp.* 能力）只记进错误表，
+// 不拖垮整个 service 导入；Runtime 初始化连上 MCP 后会 reloadPrograms 再装一次。
+let initialLoadErrors = [];
+await loadPrograms((err, dir) => initialLoadErrors.push({ program: path.basename(dir), error: String(err?.message ?? err) }));
 
 /**
  * 按当前环境变量重新装载工作流表（能力不动）。
@@ -169,7 +173,13 @@ export async function reloadPrograms() {
   const errors = [];
   clearPrograms();
   await loadPrograms((err, dir) => errors.push({ program: path.basename(dir), error: String(err?.message ?? err) }));
+  initialLoadErrors = errors;
   return errors;
+}
+
+/** 最近一次 Workflow 加载的错误表（不可用的 Workflow 与原因）。 */
+export function workflowLoadErrors() {
+  return initialLoadErrors;
 }
 
 export const startRun = runner.startRun;
@@ -389,7 +399,7 @@ export async function initMcp(options = {}) {
   const { setMcpManager } = await import('../providers/mcp.mjs');
   activeMcpManager = createMcpClientManager({
     projectRoot: PROJECT_ROOT,
-    workshopRoot: getEnv('WORKSHOP_DIR') ?? undefined,
+    workshopRoot: workspaceRoot() ?? undefined,
     ...options,
   });
   setMcpManager(activeMcpManager);
@@ -408,9 +418,14 @@ export function mcpStatus(serverId) {
   return activeMcpManager.status(serverId);
 }
 
-/** 当前工作区根（env WORKSHOP_DIR；没绑工作区返回 null）。 */
+/** 当前工作区根（env WORKSPACE_DIR，旧名 WORKSHOP_DIR 兼容；没绑工作区返回 null）。 */
+export function workspaceRoot() {
+  return currentWorkspaceRoot();
+}
+
+/** 兼容旧名。 */
 export function workshopRoot() {
-  return getEnv('WORKSHOP_DIR') ?? null;
+  return workspaceRoot();
 }
 
 /** 一个能力的 exposure（供 capability_list 过滤）。 */

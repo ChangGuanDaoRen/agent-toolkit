@@ -10,6 +10,7 @@
 //   { "llm": { "baseUrl": "...", "url": "...", "model": "...", "key": "..." } }
 // url 是完整端点；baseUrl 只给前缀，自动补 /chat/completions。url 优先。
 import { getEnv } from './env.mjs';
+import { currentWorkspaceRoot } from './workspace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +32,7 @@ export function configFiles() {
   const explicit = getEnv('CONFIG');
   if (explicit) return [path.resolve(explicit)];
   const files = [PROJECT_CONFIG];
-  const workshop = getEnv('WORKSHOP_DIR');
+  const workshop = currentWorkspaceRoot();
   if (workshop) {
     const root = path.resolve(workshop);
     // 新目录优先、旧目录兜底：两个都读（后者覆盖前者会让旧目录赢，所以只把存在的放进去）

@@ -1,7 +1,7 @@
 {
   "llm": {
     "baseUrl": "http://127.0.0.1:18080/v1",
-    "model": "Qwen3.5-9B-Q4_K_M",
+    "model": "local-model-name",
     "key": "local",
     "thinking": false
   }

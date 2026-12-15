@@ -5,7 +5,7 @@
 // 七个维度。缺省时按 boundary + provider 推导，显式声明时校验合法取值。
 //
 // 旧字段（boundary 等）不是装饰：policy.mjs 在运行时真的按它检查写边界。
-import { checkDeclaration, hasBoundary, isRepeatable } from './policy.mjs';
+import { checkDeclaration, hasBoundary, isRepeatable, checkUnifiedDeclaration } from './policy.mjs';
 
 export const PROVIDER_TYPES = new Set(['native', 'llm', 'mcp']);
 export const EFFECTS = new Set([
@@ -175,6 +175,8 @@ export function normalizeContract(id, def, options = {}) {
   };
   if (def.name === undefined) record.name = id;
   if (def.description === undefined && typeof def.summary === 'string') record.description = def.summary;
+  // 统一声明约束（boundary / writes / writeScope / effects 自洽）在注册期就检查，不只在文档里写
+  checkUnifiedDeclaration(record);
   return record;
 }
 

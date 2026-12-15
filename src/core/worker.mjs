@@ -74,6 +74,7 @@ async function writeCrashSummary(message) {
   return crashWritten;
 }
 
+let runtime = null;
 try {
   // 未捕获的异步异常与未处理的 Promise 拒绝：以前这些直接把进程带走，summary 一字不写，
   // 调用方只能等到 recoverRuns 补一份 abandoned，看不到「怎么死的」。
@@ -86,14 +87,20 @@ try {
   process.on('unhandledRejection', (reason) => {
     writeCrashSummary(`WORKER_UNHANDLED:${reason?.message ?? reason}`).finally(() => process.exit(1));
   });
-  // service.mjs 装载时会注册全部内置能力与动作（并 markStandard），
-  // runner 的能力查找依赖这一层，必须先于执行导入。
-  await import('./service.mjs');
-  // 测试或扩展用的附加能力模块（可选）：只影响这一个 worker 进程
+  // 测试或扩展用的附加能力模块（可选）：只影响这一个 worker 进程（必须在 Workflow 重载前注册）
   const extra = getEnv('CAPABILITIES_MODULE');
   // Windows 上 import 绝对路径会报 ERR_UNSUPPORTED_ESM_URL_SCHEME（'c:' 不是支持的 scheme），
   // 必须转成 file:// URL。以前这条路只在 POSIX 上能用，Windows 上等于「配了也不生效」。
   if (extra) await import(pathToFileURL(path.resolve(extra)).href);
+  // Worker 自己重建运行环境：读当前工作区的 mcp-servers.json、连 enabled 的 MCP Server、
+  // 注册 mcp.* 远程能力、重载 Workflow（引用 mcp.* 的文件型 Workflow 才能解析）。
+  // 凭据从环境变量读，不写进 spec.json / run.json / Workflow JSON。
+  const { createToolkitRuntime } = await import('./runtime.mjs');
+  runtime = await createToolkitRuntime({
+    mcp: { enabled: getEnv('NO_MCP') !== '1', connect: true },
+    workflows: { enabled: true },
+    log: (line) => process.stderr.write(`${line}\n`),
+  });
   const runner = await import('./runner.mjs');
   await runner.executeRunDir(absolute);
   process.exitCode = 0;
@@ -101,6 +108,8 @@ try {
   await writeCrashSummary(`WORKER_CRASH:${error?.message ?? error}`);
   process.exitCode = 1;
 } finally {
+  // Worker 自己管理的 MCP Client 在退出前关闭，不留下 MCP 子进程
+  if (runtime) await runtime.close().catch(() => {});
   // detached 进程没有父进程等它；显式退出，别被残留句柄挂住
   setImmediate(() => process.exit(process.exitCode ?? 0));
 }

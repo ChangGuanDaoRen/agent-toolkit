@@ -1,20 +1,19 @@
-// 用官方 MCP SDK（@modelcontextprotocol/sdk）建立 agent-toolkit MCP Server。
+// 用官方 MCP SDK v2（@modelcontextprotocol/server）建立 agent-toolkit MCP Server。
 // 协议层（initialize / ping / tools/list / tools/call / 通知 / 版本协商）交给 SDK；
 // 这里只注入工具清单与调用逻辑（mcp/server/tools.mjs）。
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Server } from '@modelcontextprotocol/server';
 import { TOOLS, callTool, textResult, structuredError } from './tools.mjs';
 
-export function createToolkitServer({ service, name = 'agent-toolkit', version = '0.2.0' } = {}) {
+export function createToolkitServer({ service, name = 'agent-toolkit', version = '0.3.0' } = {}) {
   if (!service) throw new Error('createToolkitServer: 需要 service');
   const server = new Server(
     { name, version },
     { capabilities: { tools: {} } },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+  server.setRequestHandler('tools/list', async () => ({ tools: TOOLS }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler('tools/call', async (request) => {
     const toolName = request?.params?.name;
     const args = request?.params?.arguments ?? {};
     try {

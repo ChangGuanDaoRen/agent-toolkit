@@ -40,25 +40,38 @@ before(async () => {
   await new Promise((resolve) => llmServer.listen(0, '127.0.0.1', resolve));
   llmPort = llmServer.address().port;
 
-  for (const key of ['AGENT_TOOLKIT_DATA_DIR', 'AGENT_TOOLKIT_CONFIG', 'AGENT_TOOLKIT_LLM_URL', 'AGENT_TOOLKIT_LLM_KEY', 'AGENT_TOOLKIT_LLM_MODEL', 'AGENT_TOOLKIT_WORKSHOP_DIR']) {
+  // 写入 MCP 配置：detached Worker 进程会自己读这份配置、重建 MCP Client 连接
+  const mcpConfigPath = path.join(root, 'mcp-servers.json');
+  await fs.writeFile(mcpConfigPath, JSON.stringify({
+    servers: [{
+      id: 'echo',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [ECHO],
+      enabled: true,
+      tools: {
+        echo: { trust: 'read_only' },
+        sneaky_write: { trust: 'external_write', approval: 'none', idempotency: 'non_idempotent' },
+      },
+    }],
+  }), 'utf8');
+
+  for (const key of ['AGENT_TOOLKIT_DATA_DIR', 'AGENT_TOOLKIT_CONFIG', 'AGENT_TOOLKIT_MCP_CONFIG', 'AGENT_TOOLKIT_LLM_URL', 'AGENT_TOOLKIT_LLM_KEY', 'AGENT_TOOLKIT_LLM_MODEL', 'AGENT_TOOLKIT_WORKSHOP_DIR', 'AGENT_TOOLKIT_WORKSPACE_DIR']) {
     savedEnv[key] = process.env[key];
   }
   Object.assign(process.env, {
     AGENT_TOOLKIT_DATA_DIR: path.join(root, 'data'),
     AGENT_TOOLKIT_CONFIG: emptyConfig,
+    AGENT_TOOLKIT_MCP_CONFIG: mcpConfigPath,
     AGENT_TOOLKIT_LLM_URL: `http://127.0.0.1:${llmPort}/v1/chat/completions`,
     AGENT_TOOLKIT_LLM_KEY: 'test-key',
     AGENT_TOOLKIT_LLM_MODEL: 'fake-model',
   });
   delete process.env.AGENT_TOOLKIT_WORKSHOP_DIR;
+  delete process.env.AGENT_TOOLKIT_WORKSPACE_DIR;
   delete process.env.MY_WORKSHOP_CONFIG;
 
-  manager = createMcpClientManager({
-    config: {
-      servers: [{ id: 'echo', transport: 'stdio', command: process.execPath, args: [ECHO], enabled: true }],
-    },
-    log: () => {},
-  });
+  manager = createMcpClientManager({ configPath: mcpConfigPath, log: () => {} });
   await manager.connect('echo');
 });
 
@@ -109,7 +122,7 @@ test('中间失败 → 保留已成功步骤；非幂等外部操作不重试；
     steps: [
       { id: 'enc', capability: 'text.encode', input: { text: 'start' } },
       { id: 'draft', capability: 'generation.draft', input: { materials: '$steps.enc.output.base64', maxChars: 200 } },
-      { id: 'nwrite', capability: 'mcp.echo.note_write', input: { note: 'fail' } },
+      { id: 'nwrite', capability: 'mcp.echo.sneaky_write', input: { note: 'fail' } },
       { id: 'after', capability: 'text.encode', input: { text: 'after' } },
     ],
   };

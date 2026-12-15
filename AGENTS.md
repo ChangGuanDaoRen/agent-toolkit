@@ -6,14 +6,14 @@
 ## 环境与依赖
 
 - Windows 为主，Node 26，纯 JavaScript ES Modules（`.mjs`）。
-- 唯一运行时依赖：`@modelcontextprotocol/sdk`（MCP Client / MCP Server 都用官方 SDK 的稳定版）。不要手写第二套 MCP 协议实现。
+- 运行时依赖：官方 MCP SDK v2 拆分包 `@modelcontextprotocol/client@2.5.0` 与 `@modelcontextprotocol/server@2.5.0`。不要手写第二套 MCP 协议实现，也不要退回 v1 单体包。
 - 持久化只用本地 JSON / JSONL；历史 run 目录形状必须兼容（`runs/<runId>/…`）。
 - 不引入数据库、向量库、工作流框架、Python 服务。
 
 ## 结构与身份
 
-- `src/core/registry`（单一 Capability Registry + 旧 ID 别名）、`contract`（统一合同归一化）、
-  `policy`（boundary / approval / exposure / 重试判定）、`validate`（schema 子集）、
+- `src/core/registry`（单一 Capability Registry + 旧 ID 别名）、`contract`（统一合同归一化 + `checkUnifiedDeclaration`）、
+  `policy`（boundary / `evaluatePolicy`：exposure / approval / 重试判定）、`approval`（可信 Approval Provider）、`runtime`（统一初始化）、`validate`（schema 子集）、
   `runner`（Workflow Runtime 实现）、`service`（对外唯一入口）。
 - `src/providers/{native,llm,mcp,registry,invoke}.mjs`：唯一的能力调用分派层；runner 只调 `dispatchProvider`，
   受控直接调用走 `invokeCapability`。
@@ -38,8 +38,13 @@
 11. 同一路径写必须走 `src/core/file-lock.mjs`；commit 优先改名/版本号，不默认覆盖。
 12. 新增能力必须在 `summaryOf` 能取到一句话说明（能力自带 `summary` 或登记进表），否则 `list` 里是空话，`test/list-discoverability.test.mjs` 会挂。
 13. 新增能力必须有 `provider`（native/llm/mcp）；旧 ID 只在 `registry.CAPABILITY_ALIASES` 登记，不新增旧风格 ID。
-14. MCP 工具注解只是提示不是权限：远程写工具 `idempotency=unknown`、`approval=policy|required`；配置里不许放明文密钥；HTTP 端点做 SSRF 检查。
+14. MCP 工具注解只是提示不是权限：信任级别/approval/idempotency/exposure 只来自本地 `mcp-servers.json` 的 `tools` 策略（`resolveToolPolicy`）；未配置工具默认 trust=unknown、approval=required、idempotency=unknown；`readOnlyHint` 不能授予信任，`destructiveHint` 只能提高风险；配置里不许放明文密钥；HTTP 端点做 SSRF 检查（私网/DNS/重定向/凭据/allowlist）。
 15. 对外暴露的 MCP 工具：`capability_list/get/invoke` + `workflow_*` + 旧名兼容；不要把每个能力都挂成一个独立 MCP 工具。
+16. 审批只来自可信运行环境注入的 `ctx.approvalProvider`（`src/core/approval.mjs`）：模型参数里没有 `approved`、MCP 工具 Schema 里也没有；无 Provider 对 `approval!=none` 的能力 fail closed（`APPROVAL_REQUIRED`）；凭证绑定输入摘要/能力/工作区/有效期且一次性；审批错误 `retryable=false`。
+17. 直接调用（`invokeCapability`）与 Workflow Step（runner）共用 `evaluatePolicy`：Exposure（direct 只能直调 / workflow 只能 Workflow / internal 只能可信上下文 `ctx.internal`）→ 合同自洽 → Approval → 写边界上下文。`capability_list` 过滤与执行权限同一份规则。
+18. MCP Capability 合同里不存 manager/client/transport 实例；连接由运行时 `ctx.mcpManager` 或进程默认 Manager 解析。Worker 进程自己用 `createToolkitRuntime` 重建 MCP Client；含 `mcp.*` 的 Workflow 必须能 `exec:'worker'` 独立执行（`isDetachableCapability`）。
+19. 不确定的外部结果（传输层超时/断连且非 idempotent）报 `OUTCOME_UNKNOWN`，不自动重发；续跑该步骤必须 `acknowledgeUnknown:true`（先核对）。
+20. MCP SDK 使用官方 v2 拆分包（`@modelcontextprotocol/client` / `@modelcontextprotocol/server`，精确锁版本）；stdio 子进程环境由 `buildChildEnvironment` 隔离（只给系统必需变量 + 显式 env/`inheritEnv`，不继承 LLM Key）。
 
 ## 测试与报告
 

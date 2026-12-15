@@ -6,3 +6,4 @@ mcp-servers.json
 .my-workshop/
 .agent-toolkit/
 *.bak*
+config.phone.json

@@ -17,6 +17,12 @@ function startMcp(workshopDir) {
     windowsHide: true,
   });
   let buffer = '';
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => { stderrBuf += chunk; });
+  child.on('exit', (code, signal) => {
+    if (code !== 0 || stderrBuf.trim() !== '') console.error(`[mcp ${child.pid}] exit code=${code} signal=${signal} stderr=${stderrBuf.slice(-300)}`);
+  });
+  child.stdin.on('error', () => { /* 子进程已退出时的写入错误：由调用超时/退出流程处理 */ });
   const pending = new Map();
   const events = [];
   child.stdout.on('data', (chunk) => {
@@ -46,6 +52,13 @@ function startMcp(workshopDir) {
     });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
   });
+  const notify = (method, params) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, ...(params ? { params } : {}) })}\n`);
+  };
+  const handshake = async (clientName) => {
+    await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: clientName, version: '1' } });
+    notify('notifications/initialized');
+  };
   const tool = async (name, args = {}) => {
     const reply = await call('tools/call', { name, arguments: args });
     if (reply.error) throw new Error(`${name} → ${JSON.stringify(reply.error)}`);
@@ -57,7 +70,7 @@ function startMcp(workshopDir) {
     child.stdin.end();
     setTimeout(() => { try { child.kill(); } catch { /* 已退 */ } }, 3000).unref?.();
   });
-  return { child, call, tool, stop };
+  return { child, call, notify, handshake, tool, stop };
 }
 
 const workshopDir = await fs.mkdtemp(path.join(os.tmpdir(), 'xproc-ws-'));
@@ -70,7 +83,7 @@ const note = (ok, label, extra = '') => {
 
 // --- A：启动一条会跑一会儿的只读工作流，拿到 runId 后立刻退出
 const a = startMcp(workshopDir);
-await a.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xproc-a' } });
+await a.handshake('xproc-a');
 await a.call('tools/list', {});
 const lines = Array.from({ length: 3000 }, (_, i) => `第${i}行`).join('\n');
 // map 摊开足够多元素，让 A 退出时它一定还在跑（证明「A 退出不影响已启动的 run」）
@@ -93,18 +106,18 @@ report.push(`退出  MCP A 已退出（pid=${a.child.pid}）`);
 
 // --- B：新开一个 MCP 进程，凭 runId 找回并等待
 const b = startMcp(workshopDir);
-await b.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xproc-b' } });
+await b.handshake('xproc-b');
 await b.call('tools/list', {});
 const inspected = await b.tool('inspect', { runId });
 note(['running', 'succeeded'].includes(inspected.state), 'B 能凭 runId 查到 A 启动的 run', inspected.state);
 const waited = await b.tool('wait', { runId, timeoutMs: 60_000 });
 note(waited.summary?.status === 'succeeded', 'B 等到 run 正常结束', String(waited.summary?.status));
-const onDisk = JSON.parse(await fs.readFile(path.join(workshopDir, '.my-workshop', 'runs', runId, 'logs', 'summary.json'), 'utf8'));
+const onDisk = JSON.parse(await fs.readFile(path.join(workshopDir, '.agent-toolkit', 'runs', runId, 'logs', 'summary.json'), 'utf8'));
 note(onDisk.status === 'succeeded', 'summary.json 由 worker 自己落盘');
 
 // --- 取消链路：B 再起一条，C 取消
 const c = startMcp(workshopDir);
-await c.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'xproc-c' } });
+await c.handshake('xproc-c');
 const long = await b.tool('run_inline', {
   id: 'xproc-cancel',
   waitMs: 0,

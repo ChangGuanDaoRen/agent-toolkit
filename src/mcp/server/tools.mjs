@@ -64,7 +64,7 @@ const LEGACY_TOOLS = [
   {
     name: 'capability_invoke',
     annotations: WRITE_SIDE,
-    description: '直接调用一个 Capability（不需要先建 Workflow）：走统一 invoke（输入校验 → provider 分派 → 输出校验 → 归一化结果）。approval=policy/required 的写类能力需要 approved:true。',
+    description: '直接调用一个 exposure=direct 的 Capability（不需要先建 Workflow）：走统一 invoke（Exposure/Approval 策略 → 输入校验 → provider 分派 → 输出校验 → 归一化结果）。approval 非 none 的能力需要可信运行环境的审批来源；模型参数不能自批准（没有 approved 参数），无审批来源时返回 APPROVAL_REQUIRED。',
     inputSchema: {
       type: 'object',
       required: ['id'],
@@ -72,7 +72,6 @@ const LEGACY_TOOLS = [
       properties: {
         id: { type: 'string', description: 'Capability ID（规范 ID 或旧别名）' },
         input: { type: 'object', description: '按 capability_get 的 inputSchema 给参数' },
-        approved: { type: 'boolean', description: 'approval 为 policy/required 的能力必须显式传 true（人工确认由调用方承担）' },
       },
     },
   },
@@ -425,9 +424,10 @@ export async function callTool(service, name, args = {}) {
 
   if (name === 'capability_invoke') {
     if (typeof a.id !== 'string' || a.id === '') throw new Error('CAPABILITY_INVOKE_NEEDS_ID');
+    // 直接调用：强制 exposure=direct；不注入任何审批 Provider（MCP 工具参数里没有、也不接受 approved），
+    // 需要审批的能力在没有可信 Host 审批渠道时由策略层 fail closed（APPROVAL_REQUIRED）。
     const result = await service.invokeCapability(a.id, a.input ?? {}, {
-      enforceApproval: true,
-      approved: a.approved === true,
+      invokeMode: 'direct',
       validateInput: true,
       validateOutput: true,
     });
@@ -469,7 +469,7 @@ export async function callTool(service, name, args = {}) {
     return withIdentity(withHints(await service.inspectRun(runId)), service);
   }
 
-  if (name === 'wait' || name === 'workflow_wait') return service.waitRun(a.runId, { timeoutMs: a.timeoutMs });
+  if (name === 'wait' || name === 'workflow_wait') return withIdentity(await service.waitRun(a.runId, { timeoutMs: a.timeoutMs }), service);
   if (name === 'compare' || name === 'workflow_compare') return service.compareRuns(a.runA, a.runB);
   if (name === 'stats' || name === 'workflow_stats') return service.stats({ days: a.days });
   if (name === 'status' || name === 'workflow_status') return service.listRuns(a.limit ?? 20);

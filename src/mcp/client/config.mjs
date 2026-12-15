@@ -25,39 +25,143 @@ export function resolveMcpConfigPaths({ projectRoot, workshopRoot } = {}) {
   return out;
 }
 
-export function isPrivateHost(hostname) {
-  const h = String(hostname).toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === '' || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true;
-  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true; // IPv6 私网/链路本地
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const [a, b] = h.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0
-      || (a === 169 && b === 254)
+/** 单个 IP 字面量是否属于私网/保留/回环/链路本地/云元数据。 */
+export function isPrivateAddress(address) {
+  const raw = String(address ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (raw === '') return true;
+  // IPv4-mapped IPv6（::ffff:127.0.0.1 或 ::ffff:7f00:1）
+  const mapped = /^::ffff:(.+)$/.exec(raw);
+  if (mapped) {
+    const tail = mapped[1];
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) return isPrivateAddress(tail);
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return true;
+  }
+  if (raw === '::' || raw === '::1' || raw === '0:0:0:0:0:0:0:0' || raw === '0:0:0:0:0:0:0:1') return true;
+  if (raw.startsWith('fc') || raw.startsWith('fd')) return true; // IPv6 ULA fc00::/7
+  if (/^fe[89ab][0-9a-f]:/.test(raw) || raw.startsWith('fe80')) return true; // link-local fe80::/10
+  if (raw.startsWith('ff')) return true; // multicast
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(raw)) {
+    const [a, b] = raw.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254) // link-local + 云元数据 169.254.169.254
       || (a === 172 && b >= 16 && b <= 31)
       || (a === 192 && b === 168)
-      || (a === 100 && b >= 64 && b <= 127);
+      || (a === 100 && b >= 64 && b <= 127) // CGNAT
+      || (a === 198 && (b === 18 || b === 19)) // benchmarking
+      || a >= 224; // multicast / reserved
   }
   return false;
 }
 
-export function assertSafeHttpUrl(urlText, { allowPrivateNetwork = false } = {}) {
+export function isPrivateHost(hostname) {
+  const h = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === '' || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h.includes(':')) return isPrivateAddress(h);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return isPrivateAddress(h);
+  return false;
+}
+
+/** DNS 解析检查：域名解析出的任一地址属于私网/保留即拒绝（防 DNS 指向内网与简单 rebinding）。 */
+export async function assertSafeResolvedHost(hostname, { allowPrivateNetwork = false } = {}) {
+  if (allowPrivateNetwork) return [];
+  const h = String(hostname ?? '').replace(/^\[|\]$/g, '');
+  if (isPrivateHost(h)) throw new Error(`MCP_URL_BLOCKED:${h}（默认禁止访问本机/私网地址）`);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return [h]; // IP 字面量，上面已判
+  const dns = await import('node:dns/promises');
+  let records = [];
+  try {
+    records = await dns.lookup(h, { all: true, verbatim: true });
+  } catch (err) {
+    throw new Error(`MCP_DNS_FAILED:${h}:${err?.code ?? err?.message ?? err}`);
+  }
+  for (const rec of records) {
+    if (isPrivateAddress(rec.address)) {
+      throw new Error(`MCP_URL_BLOCKED:${h} 解析到私网地址 ${rec.address}`);
+    }
+  }
+  return records.map((r) => r.address);
+}
+
+/**
+ * URL 安全检查：协议、主机、凭据、allowlist。
+ * allowPrivateNetwork 与 allowInsecureHttp 是两个独立开关：
+ *   - 本机测试放行私网不等于允许公网 http；
+ *   - 公网 http 永不携带 Authorization 头（由 manager 拒绝）。
+ */
+export function assertSafeHttpUrl(urlText, { allowPrivateNetwork = false, allowInsecureHttp = false, allowedHosts = null } = {}) {
   let u;
   try {
     u = new URL(String(urlText));
   } catch {
-    throw new Error(`MCP_CONFIG_INVALID_URL:${urlText}`);
+    throw new Error(`MCP_CONFIG_INVALID_URL:${redactSecrets(urlText)}`);
   }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    throw new Error(`MCP_CONFIG_INVALID_URL:${urlText}（只允许 http/https）`);
+    throw new Error(`MCP_CONFIG_INVALID_URL:${redactSecrets(urlText)}（只允许 http/https）`);
   }
-  if (u.protocol === 'http:' && !allowPrivateNetwork) {
-    throw new Error(`MCP_INSECURE_URL:${urlText}（远程 MCP 需要 https）`);
+  if (u.username || u.password) {
+    throw new Error('MCP_URL_CREDENTIALS:URL 里不能带 userinfo 凭据，请用 headers 的 {source:"env"}');
+  }
+  if (Array.isArray(allowedHosts) && allowedHosts.length > 0) {
+    const allowed = allowedHosts.map((item) => String(item).toLowerCase());
+    if (!allowed.includes(u.hostname.toLowerCase())) {
+      throw new Error(`MCP_HOST_NOT_ALLOWED:${u.hostname}（allowlist: ${allowed.join(', ')}）`);
+    }
+  }
+  if (u.protocol === 'http:' && !allowInsecureHttp) {
+    throw new Error(`MCP_INSECURE_URL:${redactSecrets(urlText)}（远程 MCP 需要 https；本地测试需显式 allowInsecureHttp）`);
   }
   if (!allowPrivateNetwork && isPrivateHost(u.hostname)) {
     throw new Error(`MCP_URL_BLOCKED:${u.hostname}（默认禁止访问本机/私网地址）`);
   }
   return u;
+}
+
+/** 脱敏：URL query 里的 token/key 等值、Bearer 串。用于错误与日志。 */
+export function redactSecrets(text) {
+  return String(text ?? '')
+    .replace(/([?&](?:token|key|api_key|apikey|secret|password|access_token|refresh_token)=)[^&\s]+/gi, '$1***')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1***')
+    .replace(/(x-access-token:)[A-Za-z0-9._~+/=-]+/gi, '$1***');
+}
+
+const SENSITIVE_ARG_RE = /(token|secret|password|passwd|api[-_]?key|authorization|cookie)/i;
+
+function redactArg(arg) {
+  const text = String(arg);
+  if (SENSITIVE_ARG_RE.test(text)) {
+    const eq = text.indexOf('=');
+    if (eq > 0) return `${text.slice(0, eq + 1)}***`;
+    return '***';
+  }
+  if (/^[A-Za-z0-9._~+/=-]{24,}$/.test(text) && /[0-9]/.test(text) && /[A-Za-z]/.test(text)) return '***';
+  return redactSecrets(text);
+}
+
+/** 子进程环境隔离：只给系统必需的运行变量 + 显式配置的 env / inheritEnv 白名单，不继承 LLM Key 等无关密钥。 */
+const BASE_CHILD_ENV_KEYS = [
+  'PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', 'WINDIR', 'ComSpec', 'COMSPEC',
+  'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'OS', 'PROCESSOR_ARCHITECTURE',
+];
+
+export function buildChildEnvironment(serverConfig = {}, baseEnv = process.env) {
+  const out = {};
+  for (const key of BASE_CHILD_ENV_KEYS) {
+    if (typeof baseEnv[key] === 'string') out[key] = baseEnv[key];
+  }
+  const inherit = Array.isArray(serverConfig.inheritEnv) ? serverConfig.inheritEnv : [];
+  for (const key of inherit) {
+    if (typeof key === 'string' && typeof baseEnv[key] === 'string') out[key] = baseEnv[key];
+  }
+  const secrets = resolveServerSecrets(serverConfig);
+  for (const [key, value] of Object.entries(secrets.env)) out[key] = value;
+  return out;
 }
 
 function resolveValue(spec, fieldName, serverId) {
@@ -97,10 +201,11 @@ export function sanitizeServer(server) {
   }
   const out = { id: server.id, transport: server.transport, enabled: server.enabled === true };
   if (server.command) out.command = server.command;
-  if (Array.isArray(server.args)) out.args = [...server.args];
+  if (Array.isArray(server.args)) out.args = server.args.map((arg) => redactArg(arg));
   if (url) out.url = url;
   if (server.env) out.envKeys = Object.keys(server.env);
   if (server.headers) out.headerKeys = Object.keys(server.headers);
+  if (server.tools) out.tools = Object.fromEntries(Object.entries(server.tools).map(([name, p]) => [name, { ...p }]));
   if (server.timeoutMs) out.timeoutMs = server.timeoutMs;
   return out;
 }
@@ -137,6 +242,28 @@ export function validateServers(servers, file = '(inline)') {
     const transport = raw.transport === 'streamable-http' ? 'http' : raw.transport;
     const server = { ...raw, id, transport };
     validateTransport(server, file);
+    if (server.tools !== undefined) {
+      if (!server.tools || typeof server.tools !== 'object' || Array.isArray(server.tools)) {
+        throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools 必须是 { 工具名: 策略 } 对象`);
+      }
+      for (const [toolName, policy] of Object.entries(server.tools)) {
+        if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
+          throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools.${toolName} 不是对象`);
+        }
+        if (policy.trust !== undefined && !['read_only', 'external_write', 'unknown'].includes(policy.trust)) {
+          throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools.${toolName}.trust`);
+        }
+        if (policy.approval !== undefined && !['none', 'required', 'policy'].includes(policy.approval)) {
+          throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools.${toolName}.approval`);
+        }
+        if (policy.idempotency !== undefined && !['idempotent', 'non_idempotent', 'unknown'].includes(policy.idempotency)) {
+          throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools.${toolName}.idempotency`);
+        }
+        if (policy.exposure !== undefined && !['direct', 'workflow', 'internal'].includes(policy.exposure)) {
+          throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools.${toolName}.exposure`);
+        }
+      }
+    }
     if (raw.env !== undefined || raw.headers !== undefined) {
       const env = raw.env ?? {};
       const headers = raw.headers ?? {};

@@ -72,13 +72,13 @@ export function writableDirOf(boundary) {
   return RULES[boundary]?.onlyInside ?? null;
 }
 
-// ---------------- 统一 Capability 策略（2026-12-15 重构） ----------------
+// ---------------- 统一 Capability 策略（2026-12-15 重构；第二轮：可信审批 + 完整 Exposure） ----------------
 
 /**
  * 重试判定：看 idempotency（外部副作用是否安全重复），而不是只看异常。
  *   idempotent       → 可重试（LLM 推理只多花一次调用，无外部副作用）
  *   non_idempotent   → 不自动重试（commit / organize / 外部写）
- *   unknown          → 不自动重试（MCP 未声明只读；先查询结果，不盲目重发）
+ *   unknown          → 不自动重试（未声明只读的远程工具；先确认结果，不盲目重发）
  */
 export function isRetryableCapability(capability) {
   if (!capability) return false;
@@ -88,57 +88,98 @@ export function isRetryableCapability(capability) {
   return isRepeatable(capability.boundary);
 }
 
+function policyError(code, id, detail = '') {
+  const err = new Error(`${code}:${id}${detail ? `（${detail}）` : ''}`);
+  err.code = code;
+  err.retryable = false;
+  return err;
+}
+
 /**
- * approval 策略检查。只在「受控直接调用」时开启（ctx.enforceApproval === true）：
- * Workflow 内部已由 boundary/checkContext 约束，MCP/CLI 直调能力才是需要人工确认的入口。
- * approval=none 放行；required 需要 ctx.approved===true；
- * policy 需要 ctx.approved===true，或 ctx.approvalPolicy(capability, ctx) 返回 {ok:true}。
+ * Exposure 执行期强制检查（与 capability_list 的过滤同一份规则）：
+ *   direct   直接调用允许 / Workflow 允许 / 内部允许
+ *   workflow 直接调用拒绝 / Workflow 允许 / 内部允许
+ *   internal 直接调用拒绝 / Workflow 默认拒绝 / 内部允许（ctx.internal === true）
+ * mode 来自 ctx.invokeMode（direct 默认 / workflow / internal）；internal 是可信运行上下文标记，
+ * 不能由 Workflow JSON、MCP 参数或 CLI 用户输入设置。
  */
-export function checkApproval(capability, ctx = {}) {
-  if (!ctx.enforceApproval) return;
+export function checkExposure(capability, ctx = {}) {
+  if (ctx.internal === true) return;
+  const exposure = capability.exposure ?? 'direct';
+  const mode = ctx.invokeMode ?? 'direct';
+  if (mode === 'workflow') {
+    if (exposure === 'internal') throw policyError('CAPABILITY_NOT_EXPOSED', capability.id, 'internal 不能通过 Workflow 调用');
+    return;
+  }
+  if (exposure !== 'direct') throw policyError('CAPABILITY_NOT_EXPOSED', capability.id, `${exposure} 不能直接调用`);
+}
+
+/**
+ * Approval 检查（异步，因为可信审批来源可能需要交互/IO）。
+ *   approval=none → 放行；
+ *   其它 → 必须由受信任运行环境注入 ctx.approvalProvider（不是模型参数、不是 MCP Annotation）。
+ *   没有 Provider → APPROVAL_REQUIRED（fail closed）；Provider 拒绝 → APPROVAL_DENIED。
+ * 两种错误都标 retryable=false：审批失败不能被当成可重试错误。
+ */
+export async function checkApproval(capability, input = {}, ctx = {}) {
   const mode = capability.approval ?? 'none';
   if (mode === 'none') return;
-  if (ctx.approved === true) return;
-  if (mode === 'policy' && typeof ctx.approvalPolicy === 'function') {
-    const verdict = ctx.approvalPolicy(capability, ctx);
-    if (verdict === true || verdict?.ok === true) return;
-    const err = new Error(`APPROVAL_DENIED:${capability.id}`);
-    err.code = 'APPROVAL_DENIED';
-    err.retryable = false;
-    throw err;
+  const provider = ctx.approvalProvider;
+  if (!provider || typeof provider.authorize !== 'function') {
+    throw policyError('APPROVAL_REQUIRED', capability.id, `approval=${mode}；没有可信审批来源`);
   }
-  const err = new Error(`APPROVAL_REQUIRED:${capability.id}（approval=${mode}）`);
-  err.code = 'APPROVAL_REQUIRED';
-  err.retryable = false;
-  throw err;
-}
-
-/** exposure 检查：internal 永不外露；受控入口（requireDirect）只放 direct。 */
-export function checkExposure(capability, ctx = {}) {
-  const exposure = capability.exposure ?? 'direct';
-  if (exposure === 'internal' && ctx.internal !== true) {
-    const err = new Error(`CAPABILITY_NOT_EXPOSED:${capability.id}:internal`);
-    err.code = 'CAPABILITY_NOT_EXPOSED';
-    err.retryable = false;
-    throw err;
+  let verdict;
+  try {
+    verdict = await provider.authorize({ capability, input, context: ctx, policy: mode });
+  } catch (error) {
+    throw policyError('APPROVAL_DENIED', capability.id, String(error?.message ?? error));
   }
-  if (ctx.requireDirect === true && exposure !== 'direct') {
-    const err = new Error(`CAPABILITY_NOT_EXPOSED:${capability.id}:${exposure}`);
-    err.code = 'CAPABILITY_NOT_EXPOSED';
-    err.retryable = false;
-    throw err;
+  if (!verdict || verdict.ok !== true) {
+    const code = verdict?.required === true ? 'APPROVAL_REQUIRED' : 'APPROVAL_DENIED';
+    throw policyError(code, capability.id, verdict?.reason ?? '审批被拒绝');
   }
 }
 
-/** 统一声明校验：effects / writeScope / boundary 三者必须自洽。 */
+/**
+ * 统一策略评估：直接调用（invokeCapability）与 Workflow Step（runner）走同一个入口。
+ * 顺序：Exposure → 合同自洽 → Approval → 写边界上下文。
+ */
+export async function evaluatePolicy({ capability, input = {}, ctx = {}, mode } = {}) {
+  if (!capability) throw new Error('POLICY_NO_CAPABILITY');
+  const invokeMode = mode ?? ctx.invokeMode ?? 'direct';
+  const scoped = { ...ctx, invokeMode };
+  checkExposure(capability, scoped);
+  checkUnifiedDeclaration(capability);
+  await checkApproval(capability, input, scoped);
+  checkContext(capability.id, capability.boundary, capability.writes, scoped);
+}
+
+/**
+ * 统一声明校验：boundary / writes / writeScope / effects 之间必须自洽（注册期与运行期都查）。
+ */
 export function checkUnifiedDeclaration(capability) {
-  if (capability.writeScope === 'none' && capability.writes === true) {
-    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:writes=true 但 writeScope=none`);
+  const id = capability.id;
+  const boundary = capability.boundary;
+  const writes = capability.writes === true;
+  const scope = capability.writeScope ?? 'none';
+  const effects = Array.isArray(capability.effects) ? capability.effects : [];
+
+  if (writes && scope === 'none') throw new Error(`BOUNDARY_VIOLATION:${id}:writes=true 但 writeScope=none`);
+  if (!writes && scope !== 'none') throw new Error(`BOUNDARY_VIOLATION:${id}:writes=false 但 writeScope=${scope}`);
+  if (boundary === 'produce' && scope !== 'run_staging') throw new Error(`BOUNDARY_VIOLATION:${id}:produce 需要 writeScope=run_staging`);
+  if (boundary === 'commit' && scope !== 'run_output') throw new Error(`BOUNDARY_VIOLATION:${id}:commit 需要 writeScope=run_output`);
+  if (boundary === 'organize' && scope !== 'workspace') throw new Error(`BOUNDARY_VIOLATION:${id}:organize 需要 writeScope=workspace`);
+  if (writes && !effects.includes('filesystem.write')) {
+    throw new Error(`BOUNDARY_VIOLATION:${id}:写能力 effects 必须含 filesystem.write`);
   }
-  if (capability.boundary === 'commit' && capability.writeScope !== 'run_output') {
-    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:commit 需要 writeScope=run_output`);
+  if (effects.includes('filesystem.write') && !writes) {
+    throw new Error(`BOUNDARY_VIOLATION:${id}:effects 含 filesystem.write 但 writes=false`);
   }
-  if (capability.boundary === 'organize' && capability.writeScope !== 'workspace') {
-    throw new Error(`BOUNDARY_VIOLATION:${capability.id}:organize 需要 writeScope=workspace`);
+  if (effects.includes('filesystem.write') && scope === 'none') {
+    throw new Error(`BOUNDARY_VIOLATION:${id}:effects 含 filesystem.write 但 writeScope=none`);
+  }
+  const providerType = capability.provider?.type ?? 'native';
+  if (providerType === 'mcp' && (effects.includes('filesystem.write') || scope !== 'none')) {
+    throw new Error(`BOUNDARY_VIOLATION:${id}:MCP 外部能力不能声明本地文件写入（外部写用 external.write）`);
   }
 }

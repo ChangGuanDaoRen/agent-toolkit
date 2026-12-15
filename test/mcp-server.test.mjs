@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const MCP_ENTRY = path.join(import.meta.dirname, '..', 'src', 'mcp.mjs');
 let root;
@@ -86,19 +86,37 @@ test('capability_list / capability_get：统一模型 + 默认只列 direct，in
   assert.equal(one.provider.type, 'native');
 });
 
-test('capability_invoke：直接调用统一 Capability（不建 Workflow）；校验与 approval 生效', async () => {
-  const ok = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'text.encode', input: { text: 'hello' } } }));
+test('capability_invoke：只允许 exposure=direct；模型传 approved:true 不能自我批准', async () => {
+  // direct 级能力（text.diff）直接调用成功
+  const ok = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'text.diff', input: { oldText: 'a', newText: 'b' } } }));
   assert.equal(ok.ok, true);
   assert.equal(ok.provider, 'native');
-  assert.equal(Buffer.from(ok.result.base64, 'base64').toString('utf8'), 'hello');
 
-  const bad = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'text.encode', input: {} } }));
+  // workflow 级能力不能直接调用（exposure 强制）
+  const blocked = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'text.encode', input: { text: 'hello' } } }));
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'CAPABILITY_NOT_EXPOSED');
+
+  const bad = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'text.diff', input: {} } }));
   assert.equal(bad.ok, false);
   assert.equal(bad.error.code, 'SCHEMA_INVALID');
 
+  // approval=policy 的写能力：没有可信审批来源 → APPROVAL_REQUIRED
   const denied = parsed(await client.callTool({ name: 'capability_invoke', arguments: { id: 'filesystem.promote_file', input: {} } }));
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, 'APPROVAL_REQUIRED');
+  // 模型尝试在参数里塞 approved:true：不是 Schema 字段，也不能作为审批凭证
+  const selfApproved = parsed(await client.callTool({
+    name: 'capability_invoke',
+    arguments: { id: 'filesystem.promote_file', input: {}, approved: true },
+  }));
+  assert.equal(selfApproved.ok, false);
+  assert.equal(selfApproved.error.code, 'APPROVAL_REQUIRED');
+
+  // 工具 Schema 里没有 approved 参数
+  const { tools } = await client.listTools();
+  const invokeTool = tools.find((t) => t.name === 'capability_invoke');
+  assert.equal(Object.hasOwn(invokeTool.inputSchema.properties ?? {}, 'approved'), false);
 });
 
 test('workflow_run / workflow_validate / workflow_result：新旧 ID 混用的 Workflow 可跑通', async () => {
