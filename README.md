@@ -210,7 +210,17 @@ Workflow JSON（`workflows/<id>/manifest.json` + `program.json`，旧 `programs/
 ## 与 Agent Host（my-agent）的分工
 
 - my-agent 是 Agent Host：负责对话主循环、模型路由、会话/委员、Prompt Composer（人格/Rules/Skills/Memory）、内置文件工具与 MCP Manager；agent-toolkit 保持独立执行引擎，负责确定性多步执行、能力合同、审批、Workflow、Detached Worker 与执行记录/交付。两者通过 stdio MCP 通信，不互相复制 Registry/Manager/Runtime。
-- 工作区接口：`--workspace <目录>`（`--workshop` 兼容），数据根 `<workspace>/.agent-toolkit`（旧 `.my-workshop` 可读），工作流目录 `<workspace>/workflows`（旧 `programs/` 兼容）。my-agent 按工作区复制进程，通过 `AGENT_TOOLKIT_LLM_*`（旧的 `MY_WORKSHOP_LLM_*` 兼容）传入委员模型配置。
+- 工作区接口：`--workspace <目录>`（`--workshop` 兼容），数据根 `<workspace>/.agent-toolkit`（旧 `.my-workshop` 可读），工作流目录 `<workspace>/workflows`（旧 `programs/` 兼容）。
+
+## 工作区与 Agent 身份边界（2026-12-16）
+
+Workspace 是**任务/执行资源**，不是 Agent 身份属性：
+
+- Agent 身份（Persona、Memory、Sessions、权限引用）由 Host 管理；agent-toolkit 不读取、不保存 Host 身份数据，也不要求委员固定绑定某目录。
+- 一个任务由调用方（Host 的任务级 Execution Context）在运行时指定 0 个、1 个或多个工作区；每个工作区启动一份 `--workspace` 进程，进程之间数据根与 run 历史隔离。
+- 工作区目录用于执行边界与交付：`read-file` / `extract-document` / `list-dir` 等按工作区与 `READ_ROOTS` 限制读取；`write-file` 只写 run staging；`promote-file` 只从 staging/output 交付到授权工作区；junction/符号链接与写入策略仍由 `paths.mjs` / `policy.mjs` 强制。
+- Host 可把任务级环境变量传给对应工作区进程；不传某工作区参数时执行引擎不会扩权到未授权目录，`delete-path` / `move-path` 等 organize 能力在没有工作区上下文时直接拒绝 `PATH_OUTSIDE_WORKSHOP`。
+- my-agent 通过 `AGENT_TOOLKIT_LLM_*`（旧的 `MY_WORKSHOP_LLM_*` 兼容）传入委员模型配置；模型密钥只进子进程环境，不写配置/日志。
 - 服务自述：MCP `initialize.instructions` 说明服务身份、职责、工具分类、使用注意、副作用/安全边界与不支持能力；Host 只把它当能力说明，审批/只读/暴露仍由本地策略决定。
 - 输入输出与状态语义：`validate_program` 预检不执行；`inspect/wait` 的步骤输出是摘要，真值用 `result`；`OUTCOME_UNKNOWN` 不自动重试，续跑要先核对（`acknowledgeUnknown`）。详见 `docs/mcp-integration.md`。
 
