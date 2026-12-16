@@ -8,12 +8,14 @@
   "mcpServers": {
     "toolkit": {
       "command": "node",
-      "args": ["C:/tools/my-workshop/src/mcp.mjs"],
-      "env": { "AGENT_TOOLKIT_CONFIG": "C:/tools/my-workshop/config.json" }
+      "args": ["C:/tools/agent-toolkit/src/mcp.mjs", "--workspace", "<工作区目录>"],
+      "env": { "AGENT_TOOLKIT_CONFIG": "C:/tools/agent-toolkit/config.json" }
     }
   }
 }
 ```
+
+服务级 `initialize.instructions` 说明服务身份、核心职责、能力分类、使用注意、副作用/安全边界与不支持的能力（独立执行引擎，不绑定某个 Host）；工具列表与 Schema 仍由 `tools/list` 提供，远程 annotations 只是提示，不授予信任。
 
 可用工具（官方 SDK v2：`@modelcontextprotocol/server@2.5.0`）：
 - 直接能力：`capability_list` → `capability_get` → `capability_invoke`（只允许 `exposure=direct`；没有 `approved` 参数，需要审批的能力在无审批渠道时返回 `APPROVAL_REQUIRED`）
@@ -21,6 +23,14 @@
 - 旧名（兼容）：`list / validate_program / run_program / run_inline / wait / resume / status / inspect / result / cancel / recover / compare / stats / acceptance`
 
 `capability_invoke` 走统一 `invokeCapability`：输入校验 → approval 检查 → Provider 分派 → 输出校验 → 归一化结果 `{ ok, capabilityId, provider, result|error, meta }`。
+
+## 1.1 与 my-agent 的分工和接口
+
+- **职责边界**：my-agent 负责 Agent 主循环、模型路由、会话/委员、Prompt Composer、内置文件工具、MCP Manager 与高层任务组织；agent-toolkit 负责确定性多步执行：统一 Capability Registry、Native/LLM/MCP Provider、Approval、Workflow Runtime、Detached Worker、执行记录/恢复/验证/交付。两者不互相复制实现。
+- **通信接口**：my-agent 通过 stdio MCP 以「一个工作区一个进程」接入（`--workspace <目录>`；`--workshop` 仅为旧命令兼容别名）。工作区数据根为 `<workspace>/.agent-toolkit`，历史 `.my-workshop` 仍可读；工作流目录为 `<workspace>/workflows`，旧 `programs/` 兼容。
+- **环境传给引擎**：my-agent 启动工作区型服务时设置 `AGENT_TOOLKIT_LLM_BASE_URL / AGENT_TOOLKIT_LLM_KEY / AGENT_TOOLKIT_LLM_MODEL / AGENT_TOOLKIT_LLM_THINKING`（同时保留 `MY_WORKSHOP_LLM_*` 兼容别名），并删除数据根覆盖变量，让引擎落到对应工作区；密钥只进子进程环境，不出现在 MCP 配置输出/日志。
+- **状态与不确定结果**：Workflow 输入/输出通过 `runId` 与步骤 `result` 取真值（`inspect/wait` 只是摘要）；运行状态含 queued/running/succeeded/failed/cancelled/OUTCOME_UNKNOWN 等语义，非幂等/unknown 外部写超时或断连报 `OUTCOME_UNKNOWN` 不自动重试，续跑需 `acknowledgeUnknown`（先核对）。取消是 run 级合作取消，`cancelling` 不等于 `cancelled`。
+- **独立使用**：agent-toolkit 仍可脱离 my-agent 单独作为 CLI / MCP Server / 面板运行；`npm test` 与 `npm run ui:check` 不依赖 my-agent。
 
 ## 2. 新增一个 stdio MCP Server（MCP Client 侧）
 

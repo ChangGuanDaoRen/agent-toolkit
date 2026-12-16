@@ -207,6 +207,13 @@ Workflow JSON（`workflows/<id>/manifest.json` + `program.json`，旧 `programs/
 
 模块边界：`src/workflows/`（`runtime.mjs` / `validator.mjs` / `registry.mjs` / `persistence.mjs` / `index.mjs`）是对外门面；实现体仍在 `src/core/runner.mjs`（历史路径，测试与旧 run 依赖它，经 `src/workflows/runtime.mjs` 暴露）。
 
+## 与 Agent Host（my-agent）的分工
+
+- my-agent 是 Agent Host：负责对话主循环、模型路由、会话/委员、Prompt Composer（人格/Rules/Skills/Memory）、内置文件工具与 MCP Manager；agent-toolkit 保持独立执行引擎，负责确定性多步执行、能力合同、审批、Workflow、Detached Worker 与执行记录/交付。两者通过 stdio MCP 通信，不互相复制 Registry/Manager/Runtime。
+- 工作区接口：`--workspace <目录>`（`--workshop` 兼容），数据根 `<workspace>/.agent-toolkit`（旧 `.my-workshop` 可读），工作流目录 `<workspace>/workflows`（旧 `programs/` 兼容）。my-agent 按工作区复制进程，通过 `AGENT_TOOLKIT_LLM_*`（旧的 `MY_WORKSHOP_LLM_*` 兼容）传入委员模型配置。
+- 服务自述：MCP `initialize.instructions` 说明服务身份、职责、工具分类、使用注意、副作用/安全边界与不支持能力；Host 只把它当能力说明，审批/只读/暴露仍由本地策略决定。
+- 输入输出与状态语义：`validate_program` 预检不执行；`inspect/wait` 的步骤输出是摘要，真值用 `result`；`OUTCOME_UNKNOWN` 不自动重试，续跑要先核对（`acknowledgeUnknown`）。详见 `docs/mcp-integration.md`。
+
 ## 安全与可靠性
 
 - **文件系统**：所有写入按真实路径（realpath，junction / symlink 展开后）判断边界；`produce` 只能写本次 run 的 staging，`commit` 只能写 output 或工作区，`organize` 只动工作区且不碰 `.agent-toolkit` / `.my-workshop`；覆盖默认改为版本号/备份；删除进回收站（可恢复）；同一路径写入走 `src/core/file-lock.mjs`（进程内串行 + 跨进程锁）。

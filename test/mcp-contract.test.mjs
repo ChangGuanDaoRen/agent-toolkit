@@ -42,13 +42,17 @@ async function startMcp() {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   });
   const notify = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
-  await request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
-  return { child, data, request, notify, lines };
+  const init = await request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'agent-toolkit-test', version: '1' } } });
+  return { child, data, request, notify, lines, init };
 }
 
 test('validate_program：只编译不执行、不建 run；内联与按 id 都支持；错误结构化', async () => {
   const mcp = await startMcp();
   try {
+    assert.match(mcp.init.result.instructions, /agent-toolkit/);
+    assert.match(mcp.init.result.instructions, /Workflow/);
+    assert.match(mcp.init.result.instructions, /不支持/);
+    assert.equal(mcp.init.result.serverInfo.name, 'agent-toolkit');
     const ok = await mcp.request({
       jsonrpc: '2.0', id: 2, method: 'tools/call',
       params: { name: 'validate_program', arguments: { steps: [
