@@ -64,18 +64,24 @@ test('verify-number：区间、误差、非数字', async () => {
   await assert.rejects(() => verifyNumberRun({ value: 1, expected: 2 }), /VERIFY_NUMBER_TOLERANCE/);
 });
 
-test('read-file：车间根收紧，界外被拒、车间内可读', async () => {
+test('read-file：全盘可读（排除秘密目录），工作区内相对路径正常读取', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'my-workshop-read-'));
   const workshopDir = path.join(root, 'shop');
   const outsideDir = path.join(root, 'outside');
   await fs.mkdir(workshopDir, { recursive: true });
   await fs.mkdir(outsideDir, { recursive: true });
   await fs.writeFile(path.join(workshopDir, 'ok.txt'), '车间里的内容，够长就行', 'utf8');
-  await fs.writeFile(path.join(outsideDir, 'no.txt'), '界外内容', 'utf8');
-  await assert.rejects(
-    () => readFileRun({ path: path.join(outsideDir, 'no.txt') }, { workshopDir }),
-    /PATH_OUTSIDE_WORKSHOP/,
-  );
+  await fs.writeFile(path.join(outsideDir, 'no.txt'), '界外内容也可以读', 'utf8');
+  const outside = await readFileRun({ path: path.join(outsideDir, 'no.txt') }, { workshopDir });
+  assert.ok(outside.bytes > 10);
+  const prev = process.env.AGENT_TOOLKIT_SECRET_DIRS;
+  process.env.AGENT_TOOLKIT_SECRET_DIRS = outsideDir;
+  try {
+    await assert.rejects(() => readFileRun({ path: path.join(outsideDir, 'no.txt') }, { workshopDir }), /SECRET_PATH_DENIED/);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_TOOLKIT_SECRET_DIRS;
+    else process.env.AGENT_TOOLKIT_SECRET_DIRS = prev;
+  }
   const out = await readFileRun({ path: path.join(workshopDir, 'ok.txt') }, { workshopDir });
   assert.ok(out.bytes > 10);
 });

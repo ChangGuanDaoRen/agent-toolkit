@@ -18,6 +18,7 @@ export const CAPABILITY_ALIASES = Object.freeze({
   'delete-path': 'filesystem.delete_path',
   'restore-path': 'filesystem.restore_path',
   'promote-file': 'filesystem.promote_file',
+  'process-run': 'process.run',
   'decode-text': 'text.decode',
   'encode-text': 'text.encode',
   'replace-text': 'text.replace',

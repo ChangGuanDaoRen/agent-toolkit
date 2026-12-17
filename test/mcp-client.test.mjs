@@ -245,3 +245,23 @@ test('Streamable HTTP：http/私网默认被拦；allowPrivateNetwork 与 allowI
     child.kill();
   }
 });
+
+test('Streamable HTTP：按 Server 配置 loopback 可连接本机 MCP，无需全局放开私网/明文', async () => {
+  const { child, port } = await startHttpFixture();
+  try {
+    const url = `http://127.0.0.1:${port}/mcp`;
+    const tools = { ping_http: { trust: 'read_only' }, read_count: { trust: 'read_only' } };
+    const mgr = makeManager([{
+      id: 'loopback-http', transport: 'http', url, enabled: true, tools,
+      loopback: { hosts: ['127.0.0.1'], ports: [port], paths: ['/mcp'] },
+    }]);
+    const connected = await mgr.connect('loopback-http');
+    assert.equal(connected.status, 'connected');
+    assert.ok(mgr.listTools('loopback-http').some((t) => t.name === 'ping_http'));
+    const raw = await mgr.callTool('loopback-http', 'ping_http', { text: 'loop' });
+    assert.equal(raw.structuredContent.pong, 'loop');
+    await mgr.closeAll();
+  } finally {
+    child.kill();
+  }
+});

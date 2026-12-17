@@ -12,7 +12,7 @@
     "@modelcontextprotocol/server": "2.5.0"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node scripts/test-watchdog.mjs",
     "mcp": "node src/mcp.mjs",
     "panel": "node src/panel.mjs",
     "ui:check": "node scripts/ui-smoke.mjs && node scripts/ui-ux-check.mjs"

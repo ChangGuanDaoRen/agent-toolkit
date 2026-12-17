@@ -40,6 +40,7 @@ import { contract as writeFileContract } from '../capabilities/write-file.mjs';
 import { contract as decodeTextContract } from '../capabilities/decode-text.mjs';
 import { contract as encodeTextContract } from '../capabilities/encode-text.mjs';
 import { contract as promoteFileContract } from '../capabilities/promote-file.mjs';
+import { contract as processRunContract } from '../capabilities/process-run.mjs';
 import { contract as verifyDataContract } from '../capabilities/verify-data.mjs';
 import { contract as extractContract } from '../capabilities/extract.mjs';
 import { contract as draftContract } from '../capabilities/draft.mjs';
@@ -88,6 +89,7 @@ registerBuiltin(writeFileContract.id, writeFileContract);
 registerBuiltin(decodeTextContract.id, decodeTextContract);
 registerBuiltin(encodeTextContract.id, encodeTextContract);
 registerBuiltin(promoteFileContract.id, promoteFileContract);
+registerBuiltin(processRunContract.id, processRunContract);
 registerBuiltin(verifyDataContract.id, verifyDataContract);
 registerBuiltin(stripFenceContract.id, stripFenceContract);
 registerBuiltin(splitLinesContract.id, splitLinesContract);
@@ -269,6 +271,7 @@ const SUMMARIES = {
   'filesystem.delete_path': '删除进回收站（.agent-toolkit/trash/<runId>）并写清单，可恢复',
   'filesystem.restore_path': '把回收站里的文件搬回原位；原位置有东西时存成 .restored',
   'filesystem.promote_file': '把暂存区文件交付出去（默认 output/<runId>，给 to 可落工作区根）',
+  'process.run': '在 Toolkit 工作区内执行结构化进程命令（参数数组、超时、取消）',
   'text.decode': 'base64 → 文本，非法 UTF-8 报 NOT_UTF8',
   'text.encode': '文本 → base64 + 字节数 + sha256',
   'text.replace': '按锚点改文本，返回改后全文与次数',

@@ -15,6 +15,7 @@ import {
   sanitizeServer,
   assertSafeHttpUrl,
   assertSafeResolvedHost,
+  normalizeLoopbackPolicy,
   buildChildEnvironment,
   redactSecrets,
 } from './config.mjs';
@@ -32,16 +33,16 @@ function logLine(...parts) {
 }
 
 function makeFetchGuard(options) {
-  const { allowPrivateNetwork = false, allowInsecureHttp = false, allowedHosts = null } = options;
+  const { allowPrivateNetwork = false, allowInsecureHttp = false, allowedHosts = null, loopbackPolicy = null } = options;
   return async function guardedFetch(input, init = {}) {
     let current = String(input);
     for (let hop = 0; hop < 5; hop += 1) {
-      const u = assertSafeHttpUrl(current, { allowPrivateNetwork, allowInsecureHttp, allowedHosts });
-      await assertSafeResolvedHost(u.hostname, { allowPrivateNetwork });
+      const u = assertSafeHttpUrl(current, { allowPrivateNetwork, allowInsecureHttp, allowedHosts, loopbackPolicy });
+      await assertSafeResolvedHost(u.hostname, { allowPrivateNetwork: allowPrivateNetwork || Boolean(loopbackPolicy?.enabled), loopbackOnly: Boolean(loopbackPolicy?.enabled) });
       // 明文 http 且不是本地私网放行时，不发送任何凭据头；其余情况保持 SDK 传进来的 Headers 实例原样
       // （不能把 Headers 展开成普通对象，否则 Accept / content-type 等会丢）。
       let headers = init.headers;
-      if (u.protocol === 'http:' && !allowPrivateNetwork) {
+      if (u.protocol === 'http:' && !allowPrivateNetwork && !loopbackPolicy?.enabled) {
         const h = new Headers(init.headers ?? {});
         for (const key of [...h.keys()]) {
           if (/authorization|cookie|token|key/i.test(key)) h.delete(key);
@@ -133,12 +134,14 @@ export function createMcpClientManager(options = {}) {
         maxBufferSize: Number.isInteger(server.maxBufferSize) && server.maxBufferSize > 0 ? server.maxBufferSize : 64 * 1024 * 1024,
       });
     }
-    const url = assertSafeHttpUrl(server.url, { allowPrivateNetwork, allowInsecureHttp, allowedHosts });
+    const loopbackPolicy = normalizeLoopbackPolicy(server.loopback);
+    const url = assertSafeHttpUrl(server.url, { allowPrivateNetwork, allowInsecureHttp, allowedHosts, loopbackPolicy });
     const headers = { ...secrets.headers };
+    if (loopbackPolicy?.enabled) log(`[mcp-client] ${server.id} 使用按 Server 配置的 loopback 访问（${url.host}${url.pathname}）`);
     const transport = new StreamableHTTPClientTransport(url, {
       requestInit: { headers },
       redirectPolicy: 'same-origin',
-      fetch: makeFetchGuard({ allowPrivateNetwork, allowInsecureHttp, allowedHosts }),
+      fetch: makeFetchGuard({ allowPrivateNetwork, allowInsecureHttp, allowedHosts, loopbackPolicy }),
     });
     return transport;
   }

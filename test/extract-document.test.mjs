@@ -276,15 +276,25 @@ test('不支持的后缀：明确报 UNSUPPORTED，不猜', async () => {
   await assert.rejects(extractDocument({ path: 'a.txt' }, { workshopDir: root }), /EXTRACT_DOCUMENT_UNSUPPORTED/);
 });
 
-test('越界路径与不存在的文件都报结构化错误', async () => {
+test('全盘文档可读（排除秘密目录）；不存在的文件报结构化错误', async () => {
   const root = await workshop();
   const outside = await workshop();
-  await fs.writeFile(path.join(outside, 'a.docx'), docxBytes(''), 'utf8');
-  await assert.rejects(extractDocument({ path: '../x.docx' }, { workshopDir: root }), /PATH_OUTSIDE_WORKSHOP/);
-  await assert.rejects(extractDocument({ path: path.join(outside, 'a.docx') }, { workshopDir: root }), /PATH_OUTSIDE_WORKSHOP/);
+  await fs.writeFile(path.join(outside, 'a.docx'), docxBytes('<w:p><w:r><w:t>外部文档正文</w:t></w:r></w:p>'), 'utf8');
+  // 工作区外文档现在可按绝对路径读取（共同全盘读取权）
+  const outsideResult = await extractDocument({ path: path.join(outside, 'a.docx') }, { workshopDir: root });
+  assert.match(outsideResult.text, /外部文档正文/);
+  // 秘密目录在入口拒绝
+  const prev = process.env.AGENT_TOOLKIT_SECRET_DIRS;
+  process.env.AGENT_TOOLKIT_SECRET_DIRS = outside;
+  try {
+    await assert.rejects(extractDocument({ path: path.join(outside, 'a.docx') }, { workshopDir: root }), /SECRET_PATH_DENIED/);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_TOOLKIT_SECRET_DIRS;
+    else process.env.AGENT_TOOLKIT_SECRET_DIRS = prev;
+  }
+  await assert.rejects(extractDocument({ path: '../x.docx' }, { workshopDir: root }), /EXTRACT_DOCUMENT_READ_FAILED/);
   await assert.rejects(extractDocument({ path: 'nope.docx' }, { workshopDir: root }), /EXTRACT_DOCUMENT_READ_FAILED/);
   await assert.rejects(extractDocument({}, { workshopDir: root }), /EXTRACT_DOCUMENT_NO_PATH/);
-  await assert.rejects(extractDocument({ path: 'a.docx' }, {}), /EXTRACT_DOCUMENT_NO_WORKSHOP/);
 });
 
 test('超大文件在读取前就被上限挡住', async () => {

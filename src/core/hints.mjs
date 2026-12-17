@@ -9,7 +9,8 @@ export const ERROR_HINTS = {
   // 路径与边界
   PATH_OUTSIDE_STAGING: '写入路径必须在本次运行的 staging 里；给相对路径，或先 promote-file',
   PATH_OUTSIDE_OUTPUT: '交付落点必须在成品区或工作区里',
-  PATH_OUTSIDE_WORKSHOP: 'read-file 只能读工作区与 C:/central、C:/tools、C:/my；要放宽就设 AGENT_TOOLKIT_READ_ROOTS',
+  PATH_OUTSIDE_WORKSHOP: '路径在工作区边界外；受限档位请用工作区或中央区域（读取全盘可用 read-file；秘密目录始终禁止）',
+  SECRET_PATH_DENIED: '目标位于用户指定的秘密区域；不要尝试读取或写入，换公开资料',
   PATH_INSIDE_STAGING: '交付落点不能落在本次运行的暂存区里；换个文件名或目录',
   PROMOTE_TO_IS_DIR: '交付落点写成了目录；to 要是文件名（可以带子目录）',
   BOUNDARY_VIOLATION: '这一步的能力声明与执行条件不符；先查它的 boundary 与 writes，不要绕开它硬写',

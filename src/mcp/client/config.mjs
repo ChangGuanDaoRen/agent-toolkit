@@ -68,11 +68,46 @@ export function isPrivateHost(hostname) {
 }
 
 /** DNS 解析检查：域名解析出的任一地址属于私网/保留即拒绝（防 DNS 指向内网与简单 rebinding）。 */
-export async function assertSafeResolvedHost(hostname, { allowPrivateNetwork = false } = {}) {
-  if (allowPrivateNetwork) return [];
+function isLoopbackAddress(address) {
+  const h = String(address ?? '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '::1' || h === '0:0:0:0:0:0:0:1' || h.startsWith('127.') || h.startsWith('::ffff:127.');
+}
+
+export function normalizeLoopbackPolicy(value) {
+  if (!value) return null;
+  const raw = value === true ? {} : (typeof value === 'object' && !Array.isArray(value) ? value : null);
+  if (!raw) throw new Error('MCP_CONFIG_INVALID:loopback 只支持 true 或 {hosts,ports,paths}');
+  const hosts = Array.isArray(raw.hosts) ? raw.hosts.map((h) => String(h).toLowerCase()) : ['127.0.0.1', 'localhost', '::1'];
+  for (const h of hosts) {
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1') throw new Error(`MCP_CONFIG_INVALID:loopback.hosts 只允许 127.0.0.1 / localhost / ::1，收到 ${h}`);
+  }
+  if (raw.ports !== undefined && (!Array.isArray(raw.ports) || raw.ports.some((p) => !Number.isInteger(Number(p)) || Number(p) < 1 || Number(p) > 65535))) {
+    throw new Error('MCP_CONFIG_INVALID:loopback.ports 必须是 1-65535 的端口数组');
+  }
+  if (raw.paths !== undefined && (!Array.isArray(raw.paths) || raw.paths.some((p) => typeof p !== 'string' || !p.startsWith('/')))) {
+    throw new Error('MCP_CONFIG_INVALID:loopback.paths 必须是以 / 开头的路径前缀数组');
+  }
+  return {
+    enabled: true,
+    hosts: [...new Set(hosts)],
+    ports: Array.isArray(raw.ports) ? [...new Set(raw.ports.map(Number))] : [],
+    paths: Array.isArray(raw.paths) ? [...new Set(raw.paths.map(String))] : [],
+  };
+}
+
+export async function assertSafeResolvedHost(hostname, { allowPrivateNetwork = false, loopbackOnly = false } = {}) {
+  if (allowPrivateNetwork && !loopbackOnly) return [];
   const h = String(hostname ?? '').replace(/^\[|\]$/g, '');
-  if (isPrivateHost(h)) throw new Error(`MCP_URL_BLOCKED:${h}（默认禁止访问本机/私网地址）`);
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return [h]; // IP 字面量，上面已判
+  if (loopbackOnly) {
+    if (!isPrivateHost(h)) throw new Error(`MCP_URL_BLOCKED:${h}（loopback 服务必须是本机地址）`);
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) {
+      if (!isLoopbackAddress(h)) throw new Error(`MCP_URL_BLOCKED:${h}（只允许 loopback 地址）`);
+      return [h];
+    }
+  } else if (isPrivateHost(h)) {
+    throw new Error(`MCP_URL_BLOCKED:${h}（默认禁止访问本机/私网地址）`);
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return [h];
   const dns = await import('node:dns/promises');
   let records = [];
   try {
@@ -81,8 +116,8 @@ export async function assertSafeResolvedHost(hostname, { allowPrivateNetwork = f
     throw new Error(`MCP_DNS_FAILED:${h}:${err?.code ?? err?.message ?? err}`);
   }
   for (const rec of records) {
-    if (isPrivateAddress(rec.address)) {
-      throw new Error(`MCP_URL_BLOCKED:${h} 解析到私网地址 ${rec.address}`);
+    if (loopbackOnly ? !isLoopbackAddress(rec.address) : isPrivateAddress(rec.address)) {
+      throw new Error(`MCP_URL_BLOCKED:${h} 解析到不允许的地址 ${rec.address}`);
     }
   }
   return records.map((r) => r.address);
@@ -94,7 +129,7 @@ export async function assertSafeResolvedHost(hostname, { allowPrivateNetwork = f
  *   - 本机测试放行私网不等于允许公网 http；
  *   - 公网 http 永不携带 Authorization 头（由 manager 拒绝）。
  */
-export function assertSafeHttpUrl(urlText, { allowPrivateNetwork = false, allowInsecureHttp = false, allowedHosts = null } = {}) {
+export function assertSafeHttpUrl(urlText, { allowPrivateNetwork = false, allowInsecureHttp = false, allowedHosts = null, loopbackPolicy = null } = {}) {
   let u;
   try {
     u = new URL(String(urlText));
@@ -112,6 +147,18 @@ export function assertSafeHttpUrl(urlText, { allowPrivateNetwork = false, allowI
     if (!allowed.includes(u.hostname.toLowerCase())) {
       throw new Error(`MCP_HOST_NOT_ALLOWED:${u.hostname}（allowlist: ${allowed.join(', ')}）`);
     }
+  }
+  if (loopbackPolicy?.enabled) {
+    const host = u.hostname.toLowerCase();
+    if (!loopbackPolicy.hosts.includes(host)) throw new Error(`MCP_URL_BLOCKED:${u.hostname}（该 Server 只允许配置的 loopback 主机：${loopbackPolicy.hosts.join(', ')}）`);
+    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    if (loopbackPolicy.ports.length > 0 && !loopbackPolicy.ports.includes(port)) {
+      throw new Error(`MCP_URL_BLOCKED:${u.hostname}:${port}（该 Server 只允许端口：${loopbackPolicy.ports.join(', ')}）`);
+    }
+    if (loopbackPolicy.paths.length > 0 && !loopbackPolicy.paths.some((prefix) => u.pathname === prefix || u.pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`))) {
+      throw new Error(`MCP_URL_BLOCKED:${u.pathname}（该 Server 只允许路径前缀：${loopbackPolicy.paths.join(', ')}）`);
+    }
+    return u;
   }
   if (u.protocol === 'http:' && !allowInsecureHttp) {
     throw new Error(`MCP_INSECURE_URL:${redactSecrets(urlText)}（远程 MCP 需要 https；本地测试需显式 allowInsecureHttp）`);
@@ -207,6 +254,7 @@ export function sanitizeServer(server) {
   if (server.headers) out.headerKeys = Object.keys(server.headers);
   if (server.tools) out.tools = Object.fromEntries(Object.entries(server.tools).map(([name, p]) => [name, { ...p }]));
   if (server.timeoutMs) out.timeoutMs = server.timeoutMs;
+  if (server.loopback !== undefined) out.loopback = server.loopback;
   return out;
 }
 
@@ -242,6 +290,10 @@ export function validateServers(servers, file = '(inline)') {
     const transport = raw.transport === 'streamable-http' ? 'http' : raw.transport;
     const server = { ...raw, id, transport };
     validateTransport(server, file);
+    if (server.loopback !== undefined) {
+      try { normalizeLoopbackPolicy(server.loopback); }
+      catch (err) { throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:${err.message}`); }
+    }
     if (server.tools !== undefined) {
       if (!server.tools || typeof server.tools !== 'object' || Array.isArray(server.tools)) {
         throw new Error(`MCP_CONFIG_INVALID:${file}:${id}:tools 必须是 { 工具名: 策略 } 对象`);

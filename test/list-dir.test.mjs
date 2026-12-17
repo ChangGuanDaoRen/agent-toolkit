@@ -90,18 +90,30 @@ test('list-dir：includeIgnored / includeHidden 才看得到被跳过的目录',
   assert.ok(ignored.items.some((item) => item.path === '.my-workshop/state.json'));
 });
 
-test('list-dir：越界路径一律拒绝（..、绝对路径、车间外）', async () => {
+test('list-dir：全盘可读（仍排除秘密目录），相对路径以工作区为基准', async () => {
   const root = await workshop();
   const outside = await workshop();
-  await fs.writeFile(path.join(outside, 'secret.txt'), 's', 'utf8');
-  await assert.rejects(listDir({ dir: '..' }, { workshopDir: root }), /PATH_OUTSIDE_WORKSHOP/);
-  await assert.rejects(listDir({ dir: outside }, { workshopDir: root }), /PATH_OUTSIDE_WORKSHOP/);
-  // 车间根本身允许
+  await fs.writeFile(path.join(outside, 'public-data.txt'), 's', 'utf8');
+  const names = await listDir({ dir: outside }, { workshopDir: root });
+  assert.ok(names.items.some((item) => item.path === 'public-data.txt'));
+  // 秘密目录在入口直接拒绝
+  const prev = process.env.AGENT_TOOLKIT_SECRET_DIRS;
+  process.env.AGENT_TOOLKIT_SECRET_DIRS = outside;
+  try {
+    await assert.rejects(listDir({ dir: outside }, { workshopDir: root }), /SECRET_PATH_DENIED/);
+    await assert.rejects(listDir({ dir: path.basename(outside) }, { workshopDir: path.dirname(outside) }), /SECRET_PATH_DENIED/);
+    // 列出父目录时隐藏秘密目录条目
+    const parent = await listDir({ dir: '.', depth: 1, includeHidden: true }, { workshopDir: path.dirname(outside) });
+    assert.equal(parent.items.some((item) => item.path === path.basename(outside)), false);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_TOOLKIT_SECRET_DIRS;
+    else process.env.AGENT_TOOLKIT_SECRET_DIRS = prev;
+  }
   const self = await listDir({ dir: '.' }, { workshopDir: root });
   assert.equal(self.dir, await fs.realpath(root));
 });
 
-test('list-dir：通过符号链接 / junction 指到车间外也带不出去', async (t) => {
+test('list-dir：符号链接不在递归扫描中跟随（仍可按明确路径直接读取）', async (t) => {
   const root = await workshop();
   const outside = await workshop();
   await fs.writeFile(path.join(outside, 'secret.txt'), 's', 'utf8');
@@ -112,15 +124,15 @@ test('list-dir：通过符号链接 / junction 指到车间外也带不出去', 
     t.skip('当前平台不允许创建链接');
     return;
   }
-  // 直接以链接为 dir。realResolve 会把它展开成车间外的真实路径 → 必须拒
-  await assert.rejects(listDir({ dir: 'escape' }, { workshopDir: root }), /PATH_OUTSIDE_WORKSHOP/);
-  // 从车间根列的时候，链接只作为条目出现，不会被跟进去
   const listed = await listDir({ depth: 2 }, { workshopDir: root });
   assert.ok(!listed.items.some((item) => item.path.includes('secret.txt')));
 });
 
-test('list-dir：没有车间根时明确报错，不是空列表', async () => {
-  await assert.rejects(listDir({}, {}), /LIST_NO_WORKSHOP/);
+test('list-dir：没有工作区根时可选绝对路径，不因缺工作区崩溃', async () => {
+  const root = await workshop();
+  await fs.writeFile(path.join(root, 'a.txt'), 'A', 'utf8');
+  const out = await listDir({ dir: root }, {});
+  assert.ok(out.items.some((item) => item.path === 'a.txt'));
 });
 
 test('list-dir：目录不存在 / 给了文件，都报结构化错误', async () => {

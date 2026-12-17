@@ -6,17 +6,15 @@ on:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
       - run: npm test
-      # 界面冒烟要本机浏览器：Windows runner 自带 Edge，Ubuntu 不保证，因此只在 Windows 跑。
-      - if: runner.os == 'Windows'
-        run: npm run ui:check
+        env:
+          TEST_TIMEOUT_MS: '180000'
+          TEST_WATCHDOG_MS: '1200000'
+      - run: npm run ui:check

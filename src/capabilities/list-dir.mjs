@@ -9,7 +9,7 @@ import { getEnv } from '../core/env.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { isInside, realResolve } from '../core/paths.mjs';
+import { assertNotSecretPath, isSecretPath, realResolve } from '../core/paths.mjs';
 
 // 默认跳过的非业务目录：不显式要求就别进（node_modules 一动几千条）
 const DEFAULT_IGNORES = new Set(['.agent-toolkit', '.my-workshop', 'node_modules', '.git', '.svn', '.hg']);
@@ -61,6 +61,7 @@ async function scan(dir, options, signal) {
       if (out.length >= options.scanCap) { truncated = true; break outer; }
       const kind = typeOf(dirent);
       const childRel = rel === '' ? dirent.name : `${rel}/${dirent.name}`;
+      if (isSecretPath(path.join(abs, dirent.name))) continue;
       const skipByIgnore = DEFAULT_IGNORES.has(dirent.name) && !options.includeIgnored;
       // 隐藏项（以 . 开头）默认跳过，除非显式要求；
       // .my-workshop 同时属于「非业务目录」，`includeIgnored` 必须能把它放出来。
@@ -92,21 +93,11 @@ async function scan(dir, options, signal) {
 export async function run(input, ctx) {
   ctx?.signal?.throwIfAborted?.();
   const roots = readRootsOf(ctx);
-  if (roots.length === 0) {
-    const err = new Error('LIST_NO_WORKSHOP（没有工作区根；list-dir 只能在工作区内用，或先设 AGENT_TOOLKIT_READ_ROOTS）');
-    err.retryable = false;
-    throw err;
-  }
   const rawDir = typeof input?.dir === 'string' && input.dir !== '' ? input.dir : '.';
-  // 用第一个读根当相对路径基准：工作区根是主要的「工作区」
-  const baseDir = roots[0];
+  // 相对路径以工作区为基准；绝对路径可读全盘（仍排除秘密目录，受 Windows ACL 限制）。
+  const baseDir = roots[0] || process.cwd();
   const resolved = realResolve(rawDir, baseDir);
-  const allowedRoot = roots.find((root) => isInside(resolved, root));
-  if (!allowedRoot) {
-    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawDir}（list-dir 只能在工作区内；要放宽就设 AGENT_TOOLKIT_READ_ROOTS）`);
-    err.retryable = false;
-    throw err;
-  }
+  assertNotSecretPath(resolved);
   let stat;
   try {
     stat = await fs.stat(resolved);

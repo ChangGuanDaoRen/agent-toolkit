@@ -4,34 +4,18 @@ import { getEnv } from '../core/env.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import crypto from 'node:crypto';
-import { isInside, realResolve } from '../core/paths.mjs';
+import { assertNotSecretPath, realResolve } from '../core/paths.mjs';
 
 export async function run(input, ctx) {
   let target = input?.path;
   ctx?.signal?.throwIfAborted?.();
 
-  // 工作区绑定后，read-file 只读工作区本身（以及 AGENT_TOOLKIT_READ_ROOTS 指定的目录）；
-  // 系统目录（Windows、Program Files）一律拒。
-  const DEFAULT_READ_ROOTS = ['C:/central', 'C:/tools', 'C:/my'];
-  const workshop = ctx?.workshopDir;
-  if (typeof workshop === 'string' && workshop !== '') {
-    const realWorkshop = fsSync.realpathSync.native(workshop);
-    const resolved = realResolve(String(target ?? ''), realWorkshop);
-    // 读根用执行器起跑时定格的快照（ctx.readRoots）；直接调用时退回环境变量。
-    const envRoots = Array.isArray(ctx.readRoots)
-      ? ctx.readRoots
-      : String(getEnv('READ_ROOTS') ?? '').split(/[;,]/).map((item) => item.trim()).filter(Boolean);
-    const extraRoots = (envRoots.length > 0 ? envRoots : DEFAULT_READ_ROOTS)
-      .map((root) => { try { return fsSync.realpathSync.native(root); } catch { return null; } })
-      .filter(Boolean);
-    const allowed = [realWorkshop, ...extraRoots].some((root) => isInside(resolved, root));
-    if (!allowed) {
-      const err = new Error(`PATH_OUTSIDE_WORKSHOP:${target}（read-file 只能读工作区与 C:/central、C:/tools、C:/my；要放宽就设 AGENT_TOOLKIT_READ_ROOTS）`);
-      err.retryable = false;
-      throw err;
-    }
-    target = resolved;
-  }
+  // 所有委员全盘可读（仍受 Windows ACL 限制），只排除秘密目录；工作区只作为相对路径基准，不是读取边界。
+  const workshop = typeof ctx?.workshopDir === 'string' && ctx.workshopDir !== '' ? ctx.workshopDir : null;
+  const base = workshop || (Array.isArray(ctx?.readRoots) && ctx.readRoots[0]) || process.cwd();
+  const resolved = realResolve(String(target ?? ''), base);
+  assertNotSecretPath(resolved);
+  target = resolved;
 
   try {
     const buf = await fs.readFile(target, { signal: ctx?.signal });

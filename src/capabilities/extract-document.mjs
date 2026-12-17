@@ -14,7 +14,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { isInside, realResolve } from '../core/paths.mjs';
+import { assertNotSecretPath, realResolve } from '../core/paths.mjs';
 import { readZipEntry, listZipEntries } from '../core/zip.mjs';
 import { scanXml, decodeEntities } from '../core/xml.mjs';
 
@@ -476,18 +476,9 @@ export async function run(input, ctx) {
     throw err;
   }
   const roots = readRootsOf(ctx);
-  if (roots.length === 0) {
-    const err = new Error('EXTRACT_DOCUMENT_NO_WORKSHOP:没有工作区根，读不到文档；先在工作区里跑，或设 AGENT_TOOLKIT_READ_ROOTS');
-    err.retryable = false;
-    throw err;
-  }
-  const resolved = realResolve(rawPath, roots[0].real);
-  const allowed = roots.some((item) => isInside(resolved, item.real));
-  if (!allowed) {
-    const err = new Error(`PATH_OUTSIDE_WORKSHOP:${rawPath}（只能读工作区或 AGENT_TOOLKIT_READ_ROOTS 指定的目录）`);
-    err.retryable = false;
-    throw err;
-  }
+  const baseDir = roots[0]?.real || process.cwd();
+  const resolved = realResolve(rawPath, baseDir);
+  assertNotSecretPath(resolved);
 
   let bytes;
   try {

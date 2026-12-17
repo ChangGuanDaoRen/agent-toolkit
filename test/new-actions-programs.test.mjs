@@ -148,10 +148,17 @@ test('工序：list-dir 发现文档 → extract-document 抽取 → 用提取�
   await fs.rm(path.join(workshopDir, 'scores.xlsx'), { force: true });
 });
 
-test('工序：越界的 list-dir 在真实工序里被边界挡住，不会跑到车间外', async () => {
-  const { summary } = await runSteps('newapps-escape', [
-    { id: 'bad', capability: 'list-dir', input: { dir: '../..' } },
-  ]);
-  assert.equal(summary.status, 'failed');
-  assert.match(summary.steps[0].error, /PATH_OUTSIDE_WORKSHOP/);
+test('工序：秘密目录在真实工序里被入口拒绝', async () => {
+  const prev = process.env.AGENT_TOOLKIT_SECRET_DIRS;
+  process.env.AGENT_TOOLKIT_SECRET_DIRS = path.resolve(os.tmpdir());
+  try {
+    const { summary } = await runSteps('newapps-secret', [
+      { id: 'bad', capability: 'list-dir', input: { dir: path.resolve(os.tmpdir()) } },
+    ]);
+    assert.equal(summary.status, 'failed');
+    assert.match(summary.steps[0].error, /SECRET_PATH_DENIED/);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_TOOLKIT_SECRET_DIRS;
+    else process.env.AGENT_TOOLKIT_SECRET_DIRS = prev;
+  }
 });
