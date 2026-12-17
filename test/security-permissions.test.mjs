@@ -58,6 +58,31 @@ test('process-run：工作区内执行、参数数组、退出码与超时取消
   assert.equal(processContract.approval, 'none');
 });
 
+test('process-run 超时：等进程树清理完再返回，子孙进程不残留', async () => {
+  const base = await tmp('atk-tree-');
+  const ws = path.join(base, 'ws');
+  await fs.mkdir(ws);
+  const pidFile = path.join(ws, 'child.pid');
+  const code = [
+    "const { spawn } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });",
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+    'setInterval(() => {}, 1000);',
+  ].join(' ');
+  const out = await processRun({ command: process.execPath, args: ['-e', code], timeoutMs: 900 }, { workshopDir: ws });
+  assert.equal(out.timedOut, true);
+  assert.equal(out.status, 'timeout');
+  assert.equal(out.treeKilled, true, '返回前必须确认进程树已结束');
+  const childPid = Number(await fs.readFile(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  let alive = true;
+  try { process.kill(childPid, 0); } catch { alive = false; }
+  assert.equal(alive, false, '父进程超时被杀后，子进程不能还活着');
+  const cancelled = await processRun({ command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], timeoutMs: 30000 }, { workshopDir: ws, signal: AbortSignal.timeout(600) });
+  assert.equal(cancelled.aborted || cancelled.timedOut, true);
+});
+
 test('loopback 按 Server 配置：只放行配置的主机/端口/路径；默认仍拒绝私网/明文', () => {
   const policy = normalizeLoopbackPolicy({ hosts: ['127.0.0.1'], ports: [8765], paths: ['/mcp'] });
   const ok = assertSafeHttpUrl('http://127.0.0.1:8765/mcp/v1', { loopbackPolicy: policy });

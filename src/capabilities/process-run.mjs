@@ -2,7 +2,7 @@
 // 不是 Windows 沙箱：cwd 强制限定在工作区，秘密目录与危险 cmd 元字符在入口拒绝；进程仍以当前运行身份执行。
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { assertNotSecretPath, isInside, realResolve, mentionsSecretPath } from '../core/paths.mjs';
 
 const SAFE_ENV_KEYS = [
@@ -51,14 +51,36 @@ function quoteCmdArg(value) {
   return /[\s()]/.test(text) ? `"${text}"` : text;
 }
 
-function killTree(pid) {
-  if (!pid) return;
-  try {
-    if (process.platform === 'win32') {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      killer.unref?.();
-    } else process.kill(pid, 'SIGKILL');
-  } catch { /* already gone */ }
+function processAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try { process.kill(n, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 结束整棵进程树，并等它真的退出（Windows：taskkill /T /F 同步等完 + 复核 alive）。
+ * 必须趁父进程还活着调用：父进程先退掉，taskkill 就找不到它的子孙进程了。
+ */
+async function killTree(pid, { graceMs = 3000, taskkillTimeoutMs = 5000 } = {}) {
+  const target = Number(pid);
+  if (!Number.isInteger(target) || target <= 0) return { attempted: false, ok: true, status: null, error: null };
+  let status = null;
+  let error = null;
+  if (process.platform === 'win32') {
+    const result = spawnSync('taskkill', ['/pid', String(target), '/T', '/F'], {
+      windowsHide: true, timeout: taskkillTimeoutMs, encoding: 'utf8',
+    });
+    status = result?.status ?? null;
+    error = result?.error ? String(result.error.message ?? result.error) : null;
+  } else {
+    try { process.kill(target, 'SIGKILL'); } catch (err) { error = String(err?.message ?? err); }
+  }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline && processAlive(target)) await sleep(100);
+  const exited = !processAlive(target);
+  return { attempted: true, ok: exited, status, error };
 }
 
 export async function run(input, ctx) {
@@ -157,8 +179,14 @@ export async function run(input, ctx) {
     child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => append('out', chunk));
     child.stderr?.on('data', (chunk) => append('err', chunk));
-    const timer = setTimeout(() => { timedOut = true; killTree(child.pid); }, timeoutMs);
-    const onAbort = () => { aborted = true; killTree(child.pid); };
+    // 超时/取消：先结束整棵进程树（父进程还活着才找得到子孙），等 taskkill 跑完并复核退出，再返回结果。
+    let treeKill = null;
+    const terminate = () => {
+      if (!treeKill) treeKill = killTree(child.pid).catch((err) => ({ attempted: true, ok: false, status: null, error: String(err?.message ?? err) }));
+      return treeKill;
+    };
+    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    const onAbort = () => { aborted = true; terminate(); };
     if (ctx?.signal) {
       if (ctx.signal.aborted) onAbort();
       else ctx.signal.addEventListener('abort', onAbort, { once: true });
@@ -168,16 +196,20 @@ export async function run(input, ctx) {
       ctx?.signal?.removeEventListener?.('abort', onAbort);
       reject(new Error(`PROCESS_SPAWN_FAILED:${error?.message ?? error}`));
     });
-    child.once('close', (code, signal) => {
+    child.once('close', async (code, signal) => {
       clearTimeout(timer);
       ctx?.signal?.removeEventListener?.('abort', onAbort);
+      const tree = treeKill ? await treeKill : null;
+      const status = timedOut ? 'timeout' : (aborted ? 'cancelled' : (code === 0 ? 'completed' : 'error'));
       resolve({
         ok: code === 0 && !timedOut && !aborted,
+        status,
         exitCode: code,
         signal: signal ?? null,
         timedOut,
         aborted,
         truncated,
+        treeKilled: tree ? tree.ok === true : null,
         stdout,
         stderr,
         cwd,
@@ -212,15 +244,17 @@ export const contract = {
   },
   outputSchema: {
     type: 'object',
-    required: ['ok', 'exitCode', 'signal', 'timedOut', 'aborted', 'truncated', 'stdout', 'stderr', 'cwd', 'command'],
+    required: ['ok', 'status', 'exitCode', 'signal', 'timedOut', 'aborted', 'truncated', 'treeKilled', 'stdout', 'stderr', 'cwd', 'command'],
     additionalProperties: false,
     properties: {
       ok: { type: 'boolean' },
+      status: { type: 'string', enum: ['completed', 'timeout', 'cancelled', 'error'] },
       exitCode: { type: ['number', 'null'] },
       signal: { type: ['string', 'null'] },
       timedOut: { type: 'boolean' },
       aborted: { type: 'boolean' },
       truncated: { type: 'boolean' },
+      treeKilled: { type: ['boolean', 'null'] },
       stdout: { type: 'string' },
       stderr: { type: 'string' },
       cwd: { type: 'string' },
